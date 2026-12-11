@@ -1,0 +1,13 @@
+{
+  "host": "127.0.0.1",
+  "port": 9191,
+  "mode": "windows_printer",
+  "printerName": "POS-80",
+  "tcpHost": "192.168.1.200",
+  "tcpPort": 9100,
+  "testOutputFile": "",
+  "allowedOrigins": [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000"
+  ]
+}

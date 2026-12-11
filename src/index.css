@@ -1,0 +1,99 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', system-ui, sans-serif;
+    --font-sans: 'DM Sans', system-ui, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #ffffff;
+    color: #0b192c;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Thermal Receipt Portrait Page Rules (80mm width, strictly Portrait orientation) */
+@page {
+  size: 80mm 105mm;
+  size: 80mm auto;
+  margin: 0;
+}
+
+/* Single-sheet Portrait Thermal Receipt Printing Rules (80mm and 58mm, zero Landscape auto-switch) */
+@media print {
+  @page {
+    size: 80mm 105mm;
+    size: 80mm auto;
+    margin: 0;
+  }
+
+  html, body {
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    width: 80mm !important;
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+  }
+
+  /* Completely remove main app layout from print flow so tall pages never cause a 2nd blank sheet */
+  #root {
+    display: none !important;
+  }
+
+  #thermal-print-portal {
+    display: block !important;
+    position: static !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 80mm !important;
+    height: auto !important;
+  }
+
+  #thermal-receipt-print-area,
+  #thermal-receipt-print-area * {
+    visibility: visible !important;
+    color: #000000 !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
+    text-shadow: none !important;
+  }
+
+  #thermal-receipt-print-area {
+    position: static !important;
+    box-sizing: border-box !important;
+    max-width: 100% !important;
+    margin: 0 auto !important;
+    padding: 3mm 4mm !important;
+    border: 0 !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    page-break-after: avoid !important;
+    page-break-before: avoid !important;
+  }
+
+  #thermal-receipt-print-area.paper-80mm {
+    width: 80mm !important;
+  }
+
+  #thermal-receipt-print-area.paper-58mm {
+    width: 58mm !important;
+    padding: 2.5mm 3mm !important;
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Sheikh Yaseen Tower Parking Management",
+  "description": "Entry-only parking management system with offline-first Staff Panel, automatic daily token numbering, thermal receipt printing, and Owner analytics for Sheikh Yaseen Tower.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
