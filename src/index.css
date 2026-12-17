@@ -26,18 +26,16 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Thermal Receipt Portrait Page Rules (80mm width, strictly Portrait orientation) */
+/* Thermal Receipt Portrait Page Rules (80mm width, content-sized height) */
 @page {
-  size: 80mm 105mm;
-  size: 80mm auto;
+  size: 80mm 96mm;
   margin: 0;
 }
 
 /* Single-sheet Portrait Thermal Receipt Printing Rules (80mm and 58mm, zero Landscape auto-switch) */
 @media print {
   @page {
-    size: 80mm 105mm;
-    size: 80mm auto;
+    size: 80mm 96mm;
     margin: 0;
   }
 
@@ -49,7 +47,7 @@
     width: 80mm !important;
     height: auto !important;
     min-height: 0 !important;
-    overflow: visible !important;
+    overflow: hidden !important;
   }
 
   /* Completely remove main app layout from print flow so tall pages never cause a 2nd blank sheet */
@@ -80,7 +78,7 @@
     box-sizing: border-box !important;
     max-width: 100% !important;
     margin: 0 auto !important;
-    padding: 3mm 4mm !important;
+    padding: 4.5mm 4mm 5mm 4mm !important;
     border: 0 !important;
     break-inside: avoid !important;
     page-break-inside: avoid !important;
@@ -94,6 +92,6 @@
 
   #thermal-receipt-print-area.paper-58mm {
     width: 58mm !important;
-    padding: 2.5mm 3mm !important;
+    padding: 3.5mm 3mm 4mm 3mm !important;
   }
 }

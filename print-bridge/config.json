@@ -8,6 +8,8 @@
   "testOutputFile": "",
   "allowedOrigins": [
     "http://localhost:3000",
-    "http://127.0.0.1:3000"
+    "http://127.0.0.1:3000",
+    "https://ais-dev-4jckazu4xgntnh4ttyfntp-545063646761.asia-northeast1.run.app",
+    "https://ais-pre-4jckazu4xgntnh4ttyfntp-545063646761.asia-northeast1.run.app"
   ]
 }

@@ -4,6 +4,7 @@ import {
   BookOpen,
   Building2,
   ClipboardList,
+  Cloud,
   LogOut,
   Menu,
   ShieldCheck,
@@ -12,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import type { AuthUser, ParkingSettings } from '../types/parking';
+import { useFirebaseSync } from '../services/firebaseSync';
 import { formatPkr, formatServiceTimings } from '../utils/pktTime';
 import { OwnerAnalyticsView } from './owner/OwnerAnalyticsView';
 import { OwnerRecordsView } from './owner/OwnerRecordsView';
@@ -47,6 +49,7 @@ export const OwnerPanel: React.FC<OwnerPanelProps> = ({
   onUserUpdated,
   onLogout,
 }) => {
+  const { cloudStatus } = useFirebaseSync();
   const [activeTab, setActiveTab] = useState<OwnerTab>('analytics');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -171,6 +174,20 @@ export const OwnerPanel: React.FC<OwnerPanelProps> = ({
             </div>
 
             <div className="flex items-center gap-3 shrink-0">
+              <div
+                className={`inline-flex items-center gap-1.5 text-xs font-bold px-2.5 py-1 rounded-md border whitespace-nowrap shrink-0 ${
+                  cloudStatus === 'ONLINE'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                    : cloudStatus === 'SYNCHRONIZING'
+                    ? 'border-sky-200 bg-sky-50 text-sky-800'
+                    : cloudStatus === 'SYNC ERROR'
+                    ? 'border-red-200 bg-red-50 text-red-700'
+                    : 'border-amber-200 bg-amber-50 text-amber-800'
+                }`}
+              >
+                <Cloud className="w-3.5 h-3.5" />
+                <span>{cloudStatus}</span>
+              </div>
               <span className="hidden sm:inline text-xs font-medium text-slate-600">
                 Signed in as <strong className="text-[#0B192C]">{user.username}</strong>
               </span>
@@ -194,7 +211,9 @@ export const OwnerPanel: React.FC<OwnerPanelProps> = ({
             <OwnerSettingsView settings={settings} onSettingsUpdated={onSettingsUpdated} />
           )}
           {activeTab === 'staff' && <OwnerStaffView />}
-          {activeTab === 'security' && <OwnerSecurityView user={user} onUserUpdated={onUserUpdated} />}
+          {activeTab === 'security' && (
+            <OwnerSecurityView user={user} settings={settings} onUserUpdated={onUserUpdated} />
+          )}
           {activeTab === 'guide' && <SetupGuideView />}
         </main>
       </div>

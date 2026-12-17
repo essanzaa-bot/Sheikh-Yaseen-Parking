@@ -34,6 +34,29 @@ export function formatPktReceiptDateTime(input: Date | string): string {
   return `${map.day}-${map.month}-${map.year} ${map.hour}:${map.minute} ${dayPeriod}`;
 }
 
+export function formatPktReceiptSlashDateTime(input: Date | string): string {
+  const date = typeof input === 'string' ? new Date(input) : input;
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: PKT_TIMEZONE,
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true,
+  }).formatToParts(date);
+
+  const map: Record<string, string> = {};
+  for (const p of parts) {
+    map[p.type] = p.value;
+  }
+  const hrNum = Number(map.hour || '12');
+  const hour12 = String(hrNum === 0 ? 12 : hrNum).padStart(2, '0');
+  const dayPeriod = (map.dayPeriod || 'AM').toUpperCase();
+  return `${map.day}-${map.month}-${map.year} / ${hour12}:${map.minute}:${map.second} ${dayPeriod}`;
+}
+
 export function formatPktDate(input: Date | string): string {
   const date = typeof input === 'string' ? new Date(input) : input;
   const parts = new Intl.DateTimeFormat('en-GB', {
@@ -71,7 +94,9 @@ export function formatPktShortTime(input: Date | string): string {
   }).formatToParts(date);
   const map: Record<string, string> = {};
   for (const p of parts) map[p.type] = p.value;
-  return `${map.hour}:${map.minute} ${(map.dayPeriod || '').toUpperCase()}`;
+  const hrNum = Number(map.hour || '12');
+  const hour12 = String(hrNum === 0 ? 12 : hrNum).padStart(2, '0');
+  return `${hour12}:${map.minute} ${(map.dayPeriod || 'AM').toUpperCase()}`;
 }
 
 function formatSingleHour24To12(hhmm: string): string {
@@ -99,7 +124,7 @@ export function formatReceiptTimings(startTime: string, endTime: string, is24_7:
   if (is24_7) {
     return '24/7 Service';
   }
-  return `Timings: ${formatSingleHour24To12(startTime)} to ${formatSingleHour24To12(endTime)}`;
+  return `${formatSingleHour24To12(startTime)} to ${formatSingleHour24To12(endTime)}`;
 }
 
 export function formatPkr(amount: number): string {

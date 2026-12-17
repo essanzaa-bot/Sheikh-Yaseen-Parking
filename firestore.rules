@@ -1,0 +1,375 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Global Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn()
+        && request.auth.token.email != null
+        && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAdmin() {
+      return isVerifiedUser()
+        && (
+          request.auth.token.email == 'essanzaa@gmail.com'
+          || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        );
+    }
+
+    function hasOperatorDoc() {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/operators/$(request.auth.uid));
+    }
+
+    function getOperatorData() {
+      return get(/databases/$(database)/documents/operators/$(request.auth.uid)).data;
+    }
+
+    function isActiveOperator() {
+      return hasOperatorDoc() && getOperatorData().isActive == true;
+    }
+
+    function canAccessVehicleType(vType) {
+      return isAdmin()
+        || (
+          isActiveOperator()
+          && (
+            getOperatorData().department == 'both'
+            || getOperatorData().department == vType
+          )
+        );
+    }
+
+    // 3. Entity Validation Blueprints (Anti-Update-Gap)
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 128
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.createdAt is timestamp;
+    }
+
+    function isValidOperatorProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'email', 'displayName', 'role', 'department',
+          'isActive', 'staffId', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'role', 'department',
+          'isActive', 'staffId', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 128
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.role in ['owner', 'staff']
+        && data.department in ['car', 'motorcycle', 'both']
+        && data.isActive is bool
+        && data.staffId is int && data.staffId >= 0
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSettingsDoc(data) {
+      return data.keys().hasAll([
+          'businessName', 'carRate', 'motorcycleRate', 'serviceStartTime', 'serviceEndTime',
+          'is24_7', 'currency', 'timezone', 'printerPaperWidth', 'printerMode', 'qzPrinterName',
+          'receiptHeader', 'receiptFooter', 'receiptShowCharges',
+          'carTokenStart', 'motorcycleTokenStart', 'carTokenPrefix', 'motorcycleTokenPrefix',
+          'tokenResetDaily', 'updatedByUid', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'businessName', 'carRate', 'motorcycleRate', 'serviceStartTime', 'serviceEndTime',
+          'is24_7', 'currency', 'timezone', 'printerPaperWidth', 'printerMode', 'qzPrinterName',
+          'receiptHeader', 'receiptFooter', 'receiptShowCharges',
+          'carTokenStart', 'motorcycleTokenStart', 'carTokenPrefix', 'motorcycleTokenPrefix',
+          'tokenResetDaily', 'updatedByUid', 'updatedAt'
+        ])
+        && data.businessName is string && data.businessName.size() >= 2 && data.businessName.size() <= 80
+        && data.carRate is number && data.carRate >= 0 && data.carRate <= 100000
+        && data.motorcycleRate is number && data.motorcycleRate >= 0 && data.motorcycleRate <= 100000
+        && data.serviceStartTime is string && data.serviceStartTime.size() <= 10 && data.serviceStartTime.matches('^\\d{2}:\\d{2}$')
+        && data.serviceEndTime is string && data.serviceEndTime.size() <= 10 && data.serviceEndTime.matches('^\\d{2}:\\d{2}$')
+        && data.is24_7 is bool
+        && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10
+        && data.timezone is string && data.timezone.size() >= 3 && data.timezone.size() <= 40
+        && data.printerPaperWidth in ['80mm', '58mm']
+        && data.printerMode in ['browser_auto', 'local_bridge', 'qz_tray', 'web_serial', 'preview_only']
+        && data.qzPrinterName is string && data.qzPrinterName.size() <= 80
+        && data.receiptHeader is string && data.receiptHeader.size() <= 80
+        && data.receiptFooter is string && data.receiptFooter.size() <= 120
+        && data.receiptShowCharges is bool
+        && data.carTokenStart is int && data.carTokenStart >= 1 && data.carTokenStart <= 1000000
+        && data.motorcycleTokenStart is int && data.motorcycleTokenStart >= 1 && data.motorcycleTokenStart <= 1000000
+        && data.carTokenPrefix is string && data.carTokenPrefix.size() <= 12
+        && data.motorcycleTokenPrefix is string && data.motorcycleTokenPrefix.size() <= 12
+        && data.tokenResetDaily is bool
+        && isValidId(data.updatedByUid)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTokenCounter(data) {
+      return data.keys().hasAll(['counterId', 'vehicleType', 'tokenDate', 'lastAssignedNumber', 'updatedByUid', 'updatedAt'])
+        && data.keys().hasOnly(['counterId', 'vehicleType', 'tokenDate', 'lastAssignedNumber', 'updatedByUid', 'updatedAt'])
+        && isValidId(data.counterId)
+        && data.vehicleType in ['car', 'motorcycle']
+        && data.tokenDate is string && data.tokenDate.size() >= 3 && data.tokenDate.size() <= 20
+        && data.lastAssignedNumber is int && data.lastAssignedNumber >= 0 && data.lastAssignedNumber <= 10000000
+        && isValidId(data.updatedByUid)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidParkingEntry(data) {
+      return data.keys().hasAll([
+          'clientEntryId', 'ticketNumber', 'dailyTokenNumber', 'tokenDate',
+          'vehicleRegistration', 'vehicleType', 'parkingAmount', 'entryDatetime',
+          'entryPktDate', 'staffId', 'staffName', 'operatorUid', 'deviceId',
+          'syncStatus', 'isDeleted', 'editCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'clientEntryId', 'ticketNumber', 'dailyTokenNumber', 'tokenDate',
+          'vehicleRegistration', 'vehicleType', 'parkingAmount', 'entryDatetime',
+          'entryPktDate', 'staffId', 'staffName', 'operatorUid', 'deviceId',
+          'syncStatus', 'isDeleted', 'editCount', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.clientEntryId)
+        && data.ticketNumber is string && data.ticketNumber.size() >= 3 && data.ticketNumber.size() <= 40
+        && data.dailyTokenNumber is int && data.dailyTokenNumber >= 1 && data.dailyTokenNumber <= 10000000
+        && data.tokenDate is string && data.tokenDate.size() == 10 && data.tokenDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.vehicleRegistration is string && data.vehicleRegistration.size() >= 2 && data.vehicleRegistration.size() <= 24 && data.vehicleRegistration.matches('^[A-Z0-9\\-\\s]{2,24}$')
+        && data.vehicleType in ['car', 'motorcycle']
+        && data.parkingAmount is number && data.parkingAmount >= 0 && data.parkingAmount <= 100000
+        && data.entryDatetime is string && data.entryDatetime.size() >= 10 && data.entryDatetime.size() <= 40
+        && data.entryPktDate is string && data.entryPktDate.size() == 10 && data.entryPktDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.staffId is int && data.staffId >= 0
+        && data.staffName is string && data.staffName.size() >= 1 && data.staffName.size() <= 80
+        && isValidId(data.operatorUid)
+        && data.deviceId is string && data.deviceId.size() >= 1 && data.deviceId.size() <= 80
+        && data.syncStatus in ['synced', 'reconciled']
+        && data.isDeleted is bool
+        && data.editCount is int && data.editCount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStaffDirectoryDoc(data) {
+      return data.keys().hasAll([
+          'staffKey', 'staffId', 'username', 'fullName', 'department',
+          'isActive', 'revoked', 'updatedByUid', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'staffKey', 'staffId', 'username', 'fullName', 'department',
+          'isActive', 'revoked', 'updatedByUid', 'updatedAt'
+        ])
+        && isValidId(data.staffKey)
+        && data.staffId is int && data.staffId >= 1
+        && data.username is string && data.username.size() >= 3 && data.username.size() <= 64
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 80
+        && data.department in ['car', 'motorcycle', 'both']
+        && data.isActive is bool
+        && data.revoked is bool
+        && isValidId(data.updatedByUid)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLogDoc(data) {
+      return data.keys().hasAll(['logId', 'actorUid', 'actorName', 'action', 'details', 'createdAt'])
+        && data.keys().hasOnly(['logId', 'actorUid', 'actorName', 'action', 'details', 'createdAt'])
+        && isValidId(data.logId)
+        && isValidId(data.actorUid)
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 80
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 64
+        && data.details is string && data.details.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    // 4. Collection Rules
+    match /test/{docId} {
+      allow get: if isValidId(docId) && isAdmin();
+      allow list, create, update, delete: if false;
+    }
+
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isAdmin() || (isVerifiedUser() && request.auth.uid == adminUid));
+      allow list: if isAdmin();
+      allow create: if isValidId(adminUid)
+        && isAdmin()
+        && isValidAdminUser(incoming())
+        && incoming().uid == adminUid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /operators/{operatorUid} {
+      allow get: if isValidId(operatorUid) && (isAdmin() || (isVerifiedUser() && request.auth.uid == operatorUid));
+      allow list: if isAdmin();
+      allow create: if isValidId(operatorUid)
+        && isAdmin()
+        && isValidOperatorProfile(incoming())
+        && incoming().uid == operatorUid
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(operatorUid)
+        && isAdmin()
+        && isValidOperatorProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'department', 'isActive', 'staffId', 'updatedAt']);
+      allow delete: if isValidId(operatorUid) && isAdmin();
+    }
+
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && (isAdmin() || isActiveOperator());
+      allow list: if isAdmin();
+      allow create: if isValidId(settingId)
+        && settingId == 'global'
+        && isAdmin()
+        && isValidSettingsDoc(incoming())
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(settingId)
+        && settingId == 'global'
+        && isAdmin()
+        && isValidSettingsDoc(incoming())
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'businessName', 'carRate', 'motorcycleRate', 'serviceStartTime', 'serviceEndTime',
+          'is24_7', 'currency', 'timezone', 'printerPaperWidth', 'printerMode', 'qzPrinterName',
+          'receiptHeader', 'receiptFooter', 'receiptShowCharges',
+          'carTokenStart', 'motorcycleTokenStart', 'carTokenPrefix', 'motorcycleTokenPrefix',
+          'tokenResetDaily', 'updatedByUid', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /token_counters/{counterId} {
+      allow get: if isValidId(counterId) && (isAdmin() || isActiveOperator());
+      allow list: if isAdmin() || (isActiveOperator() && (getOperatorData().department == 'both' || existing().vehicleType == getOperatorData().department));
+      allow create: if isValidId(counterId)
+        && isVerifiedUser()
+        && isValidTokenCounter(incoming())
+        && incoming().counterId == counterId
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time
+        && canAccessVehicleType(incoming().vehicleType);
+      allow update: if isValidId(counterId)
+        && isVerifiedUser()
+        && isValidTokenCounter(incoming())
+        && incoming().counterId == existing().counterId
+        && incoming().vehicleType == existing().vehicleType
+        && incoming().tokenDate == existing().tokenDate
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time
+        && (isAdmin() || incoming().lastAssignedNumber >= existing().lastAssignedNumber)
+        && canAccessVehicleType(existing().vehicleType)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['lastAssignedNumber', 'updatedByUid', 'updatedAt']);
+      allow delete: if isValidId(counterId) && isAdmin();
+    }
+
+    match /parking_entries/{clientEntryId} {
+      allow get: if isValidId(clientEntryId) && (isAdmin() || (isActiveOperator() && (getOperatorData().department == 'both' || existing().vehicleType == getOperatorData().department)));
+      allow list: if isAdmin() || (isActiveOperator() && (getOperatorData().department == 'both' || existing().vehicleType == getOperatorData().department));
+      allow create: if isValidId(clientEntryId)
+        && isVerifiedUser()
+        && isValidParkingEntry(incoming())
+        && incoming().clientEntryId == clientEntryId
+        && incoming().operatorUid == request.auth.uid
+        && incoming().isDeleted == false
+        && incoming().editCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && canAccessVehicleType(incoming().vehicleType);
+      allow update: if isValidId(clientEntryId)
+        && isVerifiedUser()
+        && isValidParkingEntry(incoming())
+        && incoming().clientEntryId == existing().clientEntryId
+        && incoming().ticketNumber == existing().ticketNumber
+        && incoming().dailyTokenNumber == existing().dailyTokenNumber
+        && incoming().tokenDate == existing().tokenDate
+        && incoming().operatorUid == existing().operatorUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'vehicleRegistration', 'vehicleType', 'parkingAmount', 'isDeleted', 'editCount',
+              'staffId', 'staffName', 'entryDatetime', 'entryPktDate', 'syncStatus', 'deviceId', 'updatedAt'
+            ])
+          )
+          || (
+            isActiveOperator()
+            && existing().isDeleted == false
+            && canAccessVehicleType(existing().vehicleType)
+            && incoming().vehicleType == existing().vehicleType
+            && incoming().parkingAmount == existing().parkingAmount
+            && incoming().diff(existing()).affectedKeys().hasOnly(['vehicleRegistration', 'isDeleted', 'editCount', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(clientEntryId) && isAdmin();
+    }
+
+    match /staff_directory/{staffKey} {
+      allow get: if isValidId(staffKey) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(staffKey)
+        && isAdmin()
+        && isValidStaffDirectoryDoc(incoming())
+        && incoming().staffKey == staffKey
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(staffKey)
+        && isAdmin()
+        && isValidStaffDirectoryDoc(incoming())
+        && incoming().staffKey == existing().staffKey
+        && incoming().staffId == existing().staffId
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'fullName', 'department', 'isActive', 'revoked', 'updatedByUid', 'updatedAt']);
+      allow delete: if isValidId(staffKey) && isAdmin();
+    }
+
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId)
+        && isVerifiedUser()
+        && (isAdmin() || isActiveOperator())
+        && isValidAuditLogDoc(incoming())
+        && incoming().logId == logId
+        && incoming().actorUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

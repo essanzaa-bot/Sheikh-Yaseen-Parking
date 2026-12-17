@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { History, RotateCcw, Save, Trash2, X } from 'lucide-react';
-import type { EntryModificationRecord, ParkingEntry, StaffDepartment } from '../../types/parking';
+import type { EntryModificationRecord, ParkingEntry, VehicleType } from '../../types/parking';
 import { formatPkr, formatPktDate, formatPktShortTime } from '../../utils/pktTime';
 
 interface EntryModHistoryModalProps {
@@ -16,7 +16,7 @@ interface EntryModHistoryModalProps {
   onClose: () => void;
   onEdit: (payload: {
     vehicleRegistration: string;
-    vehicleType?: StaffDepartment;
+    vehicleType?: VehicleType;
     parkingAmount?: number;
     reason?: string;
   }) => Promise<void>;
@@ -42,7 +42,7 @@ export const EntryModHistoryModal: React.FC<EntryModHistoryModalProps> = ({
   onRestore,
 }) => {
   const [regInput, setRegInput] = useState(entry.vehicleRegistration);
-  const [typeInput, setTypeInput] = useState<StaffDepartment>(entry.vehicleType);
+  const [typeInput, setTypeInput] = useState<VehicleType>(entry.vehicleType);
   const [amountInput, setAmountInput] = useState(String(entry.parkingAmount));
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
@@ -175,7 +175,7 @@ export const EntryModHistoryModal: React.FC<EntryModHistoryModalProps> = ({
                       <select
                         disabled={!canEdit || busy}
                         value={typeInput}
-                        onChange={(e) => setTypeInput(e.target.value as StaffDepartment)}
+                        onChange={(e) => setTypeInput(e.target.value as VehicleType)}
                         className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm focus:outline-none focus:border-[#0B192C]"
                       >
                         <option value="car">Car</option>

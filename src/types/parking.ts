@@ -1,6 +1,6 @@
 export type VehicleType = 'car' | 'motorcycle';
 
-export type StaffDepartment = 'car' | 'motorcycle';
+export type StaffDepartment = 'car' | 'motorcycle' | 'both';
 
 export type UserRole = 'owner' | 'staff';
 
@@ -176,6 +176,15 @@ export interface AuthUser {
   permissions: StaffPermissions;
 }
 
+export interface DepartmentPanelStatus {
+  department: StaffDepartment;
+  isEnabled: boolean;
+  hasPassword: boolean;
+  updatedAt: string;
+  linkedStaffId?: number | null;
+  linkedStaffName?: string | null;
+}
+
 export interface ParkingSettings {
   businessName: string;
   carRate: number;
@@ -188,7 +197,87 @@ export interface ParkingSettings {
   printerPaperWidth: PrinterPaperWidth;
   printerMode: PrinterMode;
   qzPrinterName: string;
+  receiptHeader?: string;
+  receiptFooter?: string;
+  receiptShowCharges?: boolean;
+  carTokenStart?: number;
+  motorcycleTokenStart?: number;
+  carTokenPrefix?: string;
+  motorcycleTokenPrefix?: string;
+  tokenResetDaily?: boolean;
   updatedAt: string;
+}
+
+export type HistoryDatePreset =
+  | 'today'
+  | 'yesterday'
+  | 'last7days'
+  | 'last30days'
+  | 'lastWeek'
+  | 'lastMonth'
+  | 'lastYear'
+  | 'thisMonth'
+  | 'thisYear'
+  | 'all'
+  | 'custom';
+
+export type HistorySortOption = 'date_desc' | 'date_asc' | 'token_desc' | 'token_asc';
+
+export interface HistoryPeriodSummary {
+  daily: { count: number; carCount: number; motorcycleCount: number; amount: number; date: string };
+  weekly: { count: number; carCount: number; motorcycleCount: number; amount: number; startDate: string; endDate: string };
+  monthly: { count: number; carCount: number; motorcycleCount: number; amount: number; startDate: string; endDate: string };
+  yearly: { count: number; carCount: number; motorcycleCount: number; amount: number; startDate: string; endDate: string };
+}
+
+export interface DriveBackupHistoryRecord {
+  id: number;
+  backupType: 'auto_entry' | 'manual_full' | 'manual_month' | 'restore';
+  status: 'success' | 'failed';
+  folderPath: string;
+  fileName: string;
+  driveFileId: string;
+  recordCount: number;
+  dateRange: string;
+  errorMessage: string;
+  actorUsername: string;
+  createdAt: string;
+}
+
+export interface DriveStatusSummary {
+  targetAdminEmail: string;
+  connectedEmail: string | null;
+  lastSuccessfulBackupAt: string | null;
+  lastError: string | null;
+  pendingCount: number;
+  failedCount: number;
+  syncedCount: number;
+  totalEntriesCount: number;
+  rootFolderName: string;
+  recentHistory: DriveBackupHistoryRecord[];
+}
+
+export interface DriveFileItem {
+  id: string;
+  name: string;
+  folderPath: string;
+  mimeType: string;
+  modifiedTime: string;
+  sizeBytes: number;
+}
+
+export interface RestorePreviewSummary {
+  sourceLabel: string;
+  fileName: string;
+  totalInFile: number;
+  newRecords: number;
+  duplicatesSkipped: number;
+  deletedInBackupSkipped: number;
+  tokenConflictsReconciled: number;
+  dateRangeStart: string | null;
+  dateRangeEnd: string | null;
+  carCount: number;
+  motorcycleCount: number;
 }
 
 export interface ParkingEntry {
@@ -207,6 +296,9 @@ export interface ParkingEntry {
   staffName: string;
   syncStatus: SyncStatus;
   deviceId: string;
+  driveSyncStatus?: 'pending' | 'syncing' | 'synced' | 'failed' | null;
+  driveSyncedAt?: string | null;
+  driveLastError?: string | null;
   isDeleted?: boolean;
   editCount?: number;
   hasUndoableEdit?: boolean;
@@ -310,11 +402,25 @@ export interface AnalyticsTimeSeriesPoint {
   totalIncome: number;
 }
 
+export interface LiveAnalyticsSummary {
+  todayCars: number;
+  todayMotorcycles: number;
+  todayVehicles: number;
+  todayIncome: number;
+  todayCarIncome: number;
+  todayMotorcycleIncome: number;
+  monthIncome: number;
+  overallIncome: number;
+  overallCarIncome: number;
+  overallMotorcycleIncome: number;
+}
+
 export interface AnalyticsResponse {
   period: string;
   startDate: string;
   endDate: string;
   financialAllowed?: boolean;
+  liveSummary?: LiveAnalyticsSummary;
   totals: AnalyticsPeriodTotals;
   previousTotals: AnalyticsPeriodTotals;
   dailySeries: AnalyticsTimeSeriesPoint[];

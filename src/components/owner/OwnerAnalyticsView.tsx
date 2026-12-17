@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -11,20 +11,24 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Calendar, TrendingDown, TrendingUp } from 'lucide-react';
+import { Calendar, Download, FileSpreadsheet, Printer, TrendingDown, TrendingUp } from 'lucide-react';
 import type { AnalyticsResponse } from '../../types/parking';
-import { fetchOwnerAnalytics } from '../../services/api';
-import { subscribeRealtimeEvents } from '../../services/realtime';
-import { formatPkr, getPktDateStr } from '../../utils/pktTime';
+import { fetchOwnerAnalytics, fetchOwnerRecords } from '../../services/api';
+import { useFirebaseSync } from '../../services/firebaseSync';
+import { escapeReportHtml, printA4ReportHtml } from '../../services/printerService';
+import { isRealtimeConnected, subscribeRealtimeEvents } from '../../services/realtime';
+import { formatPkr, formatPktDate, formatPktShortTime, getPktDateStr } from '../../utils/pktTime';
 
 const PERIODS = [
   { id: 'today', label: 'Today' },
   { id: 'yesterday', label: 'Yesterday' },
-  { id: 'last7days', label: 'Last 7 days' },
-  { id: 'lastMonth', label: 'Last month' },
-  { id: 'last3months', label: 'Last 3 months' },
-  { id: 'last6months', label: 'Last 6 months' },
-  { id: 'lastYear', label: 'Last year' },
+  { id: 'last7days', label: 'Last 7 Days' },
+  { id: 'lastMonth', label: 'Last Month' },
+  { id: 'last3months', label: 'Last 3 Months' },
+  { id: 'last6months', label: 'Last 6 Months' },
+  { id: 'lastYear', label: '1 Year' },
+  { id: 'last2years', label: '2 Years' },
+  { id: 'last3years', label: '3 Years' },
   { id: 'custom', label: 'Custom' },
 ] as const;
 
@@ -40,40 +44,59 @@ function calcDeltaPct(current: number, previous: number): { label: string; posit
 }
 
 export const OwnerAnalyticsView: React.FC = () => {
+  const { cloudEntries } = useFirebaseSync();
   const [period, setPeriod] = useState<string>('today');
   const [customStart, setCustomStart] = useState(() => getPktDateStr());
   const [customEnd, setCustomEnd] = useState(() => getPktDateStr());
   const [data, setData] = useState<AnalyticsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [reportTab, setReportTab] = useState<'daily' | 'monthly' | 'staff'>('daily');
+  const [exporting, setExporting] = useState(false);
+  const [reportTab, setReportTab] = useState<'combined' | 'car' | 'motorcycle' | 'staff'>('combined');
+  const [seriesView, setSeriesView] = useState<'daily' | 'monthly'>('daily');
   const requestSeqRef = useRef(0);
+  const cloudEntriesSig = useMemo(
+    () =>
+      cloudEntries
+        .map(
+          (e) =>
+            `${e.clientEntryId}:${e.vehicleRegistration}:${e.vehicleType}:${e.parkingAmount}:${Boolean(
+              e.isDeleted
+            )}:${Number(e.editCount || 0)}`
+        )
+        .join('|'),
+    [cloudEntries]
+  );
+  const prevCloudSigRef = useRef(cloudEntriesSig);
 
-  const loadAnalytics = useCallback(async (silent = false) => {
-    const seq = ++requestSeqRef.current;
-    if (!silent) {
-      setLoading(true);
-    }
-    setError('');
-    try {
-      const res = await fetchOwnerAnalytics(
-        period,
-        period === 'custom' ? customStart : undefined,
-        period === 'custom' ? customEnd : undefined
-      );
-      if (seq !== requestSeqRef.current) return;
-      setData(res);
-    } catch (err) {
-      if (seq !== requestSeqRef.current) return;
+  const loadAnalytics = useCallback(
+    async (silent = false) => {
+      const seq = ++requestSeqRef.current;
       if (!silent) {
-        setError(err instanceof Error ? err.message : 'Failed to load analytics.');
+        setLoading(true);
       }
-    } finally {
-      if (seq === requestSeqRef.current && !silent) {
-        setLoading(false);
+      setError('');
+      try {
+        const res = await fetchOwnerAnalytics(
+          period,
+          period === 'custom' ? customStart : undefined,
+          period === 'custom' ? customEnd : undefined
+        );
+        if (seq !== requestSeqRef.current) return;
+        setData(res);
+      } catch (err) {
+        if (seq !== requestSeqRef.current) return;
+        if (!silent) {
+          setError(err instanceof Error ? err.message : 'Failed to load analytics.');
+        }
+      } finally {
+        if (seq === requestSeqRef.current && !silent) {
+          setLoading(false);
+        }
       }
-    }
-  }, [period, customStart, customEnd]);
+    },
+    [period, customStart, customEnd]
+  );
 
   useEffect(() => {
     void loadAnalytics(false);
@@ -86,7 +109,8 @@ export const OwnerAnalyticsView: React.FC = () => {
         evt.type === 'entry_updated' ||
         evt.type === 'entry_deleted' ||
         evt.type === 'entries_synced' ||
-        evt.type === 'data_cleared'
+        evt.type === 'data_cleared' ||
+        evt.type === 'day_rollover'
       ) {
         void loadAnalytics(true);
       }
@@ -94,6 +118,13 @@ export const OwnerAnalyticsView: React.FC = () => {
   }, [loadAnalytics]);
 
   useEffect(() => {
+    if (prevCloudSigRef.current === cloudEntriesSig) return;
+    prevCloudSigRef.current = cloudEntriesSig;
+    void loadAnalytics(true);
+  }, [cloudEntriesSig, loadAnalytics]);
+
+  useEffect(() => {
+    let knownPktDate = getPktDateStr();
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
         void loadAnalytics(true);
@@ -102,10 +133,16 @@ export const OwnerAnalyticsView: React.FC = () => {
     window.addEventListener('focus', onVisible);
     document.addEventListener('visibilitychange', onVisible);
     const interval = setInterval(() => {
-      if (document.visibilityState === 'visible') {
+      const nextPktDate = getPktDateStr();
+      if (nextPktDate !== knownPktDate) {
+        knownPktDate = nextPktDate;
+        void loadAnalytics(true);
+        return;
+      }
+      if (document.visibilityState === 'visible' && !isRealtimeConnected()) {
         void loadAnalytics(true);
       }
-    }, 15000);
+    }, 5000);
     return () => {
       window.removeEventListener('focus', onVisible);
       document.removeEventListener('visibilitychange', onVisible);
@@ -115,28 +152,256 @@ export const OwnerAnalyticsView: React.FC = () => {
 
   const totals = data?.totals;
   const prev = data?.previousTotals;
+  const live = data?.liveSummary;
 
-  const carDelta = totals && prev ? calcDeltaPct(totals.carCount, prev.carCount) : null;
-  const motoDelta = totals && prev ? calcDeltaPct(totals.motorcycleCount, prev.motorcycleCount) : null;
+  const totalIncDelta = totals && prev ? calcDeltaPct(totals.totalIncome, prev.totalIncome) : null;
   const totalVehDelta = totals && prev ? calcDeltaPct(totals.totalVehicles, prev.totalVehicles) : null;
   const carIncDelta = totals && prev ? calcDeltaPct(totals.carIncome, prev.carIncome) : null;
   const motoIncDelta = totals && prev ? calcDeltaPct(totals.motorcycleIncome, prev.motorcycleIncome) : null;
-  const totalIncDelta = totals && prev ? calcDeltaPct(totals.totalIncome, prev.totalIncome) : null;
+
+  const activeSeries = seriesView === 'monthly' ? data?.monthlySeries || [] : data?.dailySeries || [];
+
+  const handlePrintReport = async () => {
+    if (!data) return;
+    const titleLabel =
+      reportTab === 'car'
+        ? 'Car Parking Report'
+        : reportTab === 'motorcycle'
+        ? 'Motorcycle Parking Report'
+        : reportTab === 'staff'
+        ? 'Staff Collection Report'
+        : 'Combined Financial & Traffic Report';
+
+    let tableHtml = '';
+    if (reportTab === 'staff') {
+      const rows = data.staffBreakdown
+        .map(
+          (r) =>
+            `<tr><td>${escapeReportHtml(r.staffName)}</td><td class="num">${r.carCount}</td><td class="num">${
+              r.motorcycleCount
+            }</td><td class="num">${r.totalVehicles}</td><td class="num">${escapeReportHtml(
+              formatPkr(r.totalIncome)
+            )}</td></tr>`
+        )
+        .join('');
+      tableHtml = `<table><thead><tr><th>Staff Member</th><th class="num">Cars</th><th class="num">Motorcycles</th><th class="num">Total Vehicles</th><th class="num">Collected</th></tr></thead><tbody>${
+        rows || '<tr><td colspan="5">No records found.</td></tr>'
+      }</tbody></table>`;
+    } else if (reportTab === 'car') {
+      const rows = activeSeries
+        .map(
+          (r) =>
+            `<tr><td>${escapeReportHtml(r.label)}</td><td class="num">${r.carCount}</td><td class="num">${escapeReportHtml(
+              formatPkr(r.carIncome)
+            )}</td></tr>`
+        )
+        .join('');
+      tableHtml = `<table><thead><tr><th>${
+        seriesView === 'monthly' ? 'Month' : 'Date (PKT)'
+      }</th><th class="num">Total Cars</th><th class="num">Car Income</th></tr></thead><tbody>${
+        rows || '<tr><td colspan="3">No car records found.</td></tr>'
+      }</tbody></table>`;
+    } else if (reportTab === 'motorcycle') {
+      const rows = activeSeries
+        .map(
+          (r) =>
+            `<tr><td>${escapeReportHtml(r.label)}</td><td class="num">${
+              r.motorcycleCount
+            }</td><td class="num">${escapeReportHtml(formatPkr(r.motorcycleIncome))}</td></tr>`
+        )
+        .join('');
+      tableHtml = `<table><thead><tr><th>${
+        seriesView === 'monthly' ? 'Month' : 'Date (PKT)'
+      }</th><th class="num">Total Motorcycles</th><th class="num">Motorcycle Income</th></tr></thead><tbody>${
+        rows || '<tr><td colspan="3">No motorcycle records found.</td></tr>'
+      }</tbody></table>`;
+    } else {
+      const rows = activeSeries
+        .map(
+          (r) =>
+            `<tr><td>${escapeReportHtml(r.label)}</td><td class="num">${r.carCount}</td><td class="num">${escapeReportHtml(
+              formatPkr(r.carIncome)
+            )}</td><td class="num">${r.motorcycleCount}</td><td class="num">${escapeReportHtml(
+              formatPkr(r.motorcycleIncome)
+            )}</td><td class="num">${r.totalVehicles}</td><td class="num">${escapeReportHtml(
+              formatPkr(r.totalIncome)
+            )}</td></tr>`
+        )
+        .join('');
+      tableHtml = `<table><thead><tr><th>${
+        seriesView === 'monthly' ? 'Month' : 'Date (PKT)'
+      }</th><th class="num">Cars</th><th class="num">Car Income</th><th class="num">Motorcycles</th><th class="num">Moto Income</th><th class="num">Total Vehicles</th><th class="num">Combined Income</th></tr></thead><tbody>${
+        rows || '<tr><td colspan="7">No records found.</td></tr>'
+      }</tbody></table>`;
+    }
+
+    await printA4ReportHtml(
+      `Sheikh Yaseen Tower - ${titleLabel}`,
+      `<div class="hdr"><h1>Sheikh Yaseen Tower - ${escapeReportHtml(titleLabel)}</h1><p>Range: ${escapeReportHtml(
+        data.startDate
+      )} to ${escapeReportHtml(data.endDate)} (Asia/Karachi)</p></div>
+      <div class="kpis">
+        <div class="kpi"><div class="kpi-label">Cars (Period)</div><div class="kpi-val">${data.totals.carCount}</div></div>
+        <div class="kpi"><div class="kpi-label">Motorcycles (Period)</div><div class="kpi-val">${data.totals.motorcycleCount}</div></div>
+        <div class="kpi"><div class="kpi-label">Total Vehicles</div><div class="kpi-val">${data.totals.totalVehicles}</div></div>
+        <div class="kpi"><div class="kpi-label">Total Income</div><div class="kpi-val">${escapeReportHtml(
+          formatPkr(data.totals.totalIncome)
+        )}</div></div>
+      </div>
+      ${tableHtml}
+      <div class="foot">Generated on ${escapeReportHtml(formatPktDate(new Date()))} ${escapeReportHtml(
+        formatPktShortTime(new Date())
+      )}</div>`
+    );
+  };
+
+  const handleExport = async (kind: 'csv' | 'xlsx') => {
+    if (!data || exporting) return;
+    setExporting(true);
+    setError('');
+    try {
+      const vtFilter =
+        reportTab === 'car' ? 'car' : reportTab === 'motorcycle' ? 'motorcycle' : undefined;
+      const res = await fetchOwnerRecords({
+        startDate: data.startDate,
+        endDate: data.endDate,
+        vehicleType: vtFilter,
+        limit: 5000,
+      });
+
+      const fileTag = `${reportTab}-${period}-${getPktDateStr()}`;
+      if (kind === 'csv') {
+        const esc = (v: string | number) => {
+          const s = String(v);
+          return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+        };
+        const headers = [
+          'Ticket Number',
+          'Token No',
+          'Vehicle Registration',
+          'Vehicle Type',
+          'Amount (PKR)',
+          'Date',
+          'Entry Time',
+          'Staff Member',
+        ];
+        const lines = [
+          headers.map(esc).join(','),
+          ...res.records.map((r) =>
+            [
+              r.ticketNumber,
+              r.dailyTokenNumber,
+              r.vehicleRegistration,
+              r.vehicleType === 'car' ? 'Car' : 'Motorcycle',
+              r.parkingAmount,
+              formatPktDate(r.entryDatetime),
+              formatPktShortTime(r.entryDatetime),
+              r.staffName,
+            ]
+              .map(esc)
+              .join(',')
+          ),
+        ];
+        const blob = new Blob([lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `sheikh-yaseen-${fileTag}.csv`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      } else {
+        type Row = {
+          ticketNumber: string;
+          dailyTokenNumber: number;
+          vehicleRegistration: string;
+          vehicleType: string;
+          parkingAmount: number;
+          date: string;
+          entryTime: string;
+          staffName: string;
+        };
+        const rows: Row[] = res.records.map((r) => ({
+          ticketNumber: r.ticketNumber,
+          dailyTokenNumber: r.dailyTokenNumber,
+          vehicleRegistration: r.vehicleRegistration,
+          vehicleType: r.vehicleType === 'car' ? 'Car' : 'Motorcycle',
+          parkingAmount: r.parkingAmount,
+          date: formatPktDate(r.entryDatetime),
+          entryTime: formatPktShortTime(r.entryDatetime),
+          staffName: r.staffName,
+        }));
+        const columns = [
+          { column: 'Ticket Number', type: String, value: (row: Row) => row.ticketNumber, width: 22 },
+          { column: 'Token No', type: Number, value: (row: Row) => row.dailyTokenNumber, width: 12 },
+          { column: 'Vehicle Reg.', type: String, value: (row: Row) => row.vehicleRegistration, width: 20 },
+          { column: 'Vehicle Type', type: String, value: (row: Row) => row.vehicleType, width: 14 },
+          { column: 'Amount (PKR)', type: Number, value: (row: Row) => row.parkingAmount, width: 14 },
+          { column: 'Date', type: String, value: (row: Row) => row.date, width: 14 },
+          { column: 'Entry Time', type: String, value: (row: Row) => row.entryTime, width: 14 },
+          { column: 'Staff Member', type: String, value: (row: Row) => row.staffName, width: 18 },
+        ];
+        const { default: writeXlsxFile } = await import('write-excel-file/browser');
+        await writeXlsxFile(rows, {
+          columns,
+          sheet: `Sheikh Yaseen ${reportTab}`,
+        }).toFile(`sheikh-yaseen-${fileTag}.xlsx`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Report export failed.');
+    } finally {
+      setExporting(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
       {/* Header & Period Filter Bar */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-[#0B192C]">Owner Analytics &amp; Income Reports</h1>
-          <p className="text-xs text-slate-500 mt-0.5">
-            {data
-              ? `Showing real entry transactions from ${data.startDate} to ${data.endDate} (Asia/Karachi)`
-              : 'Real-time revenue and vehicle counts from saved parking entries'}
-          </p>
+      <div className="flex flex-col gap-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div>
+            <h1 className="text-2xl font-bold text-[#0B192C]">Owner Analytics &amp; Income Reports</h1>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {data
+                ? `Live business totals & period breakdown from ${data.startDate} to ${data.endDate} (Asia/Karachi)`
+                : 'Real-time revenue and vehicle counts from saved parking entries'}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={!data}
+              onClick={() => void handlePrintReport()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-[#0B192C] hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              Print Report
+            </button>
+            <button
+              type="button"
+              disabled={!data || exporting}
+              onClick={() => void handleExport('csv')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-[#0B192C] hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              CSV
+            </button>
+            <button
+              type="button"
+              disabled={!data || exporting}
+              onClick={() => void handleExport('xlsx')}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B192C] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#132948] disabled:opacity-50 cursor-pointer"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5 text-[#E8C56E]" />
+              Excel
+            </button>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
+        {/* All 10 Period Buttons */}
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit">
           {PERIODS.map((p) => (
             <button
               key={p.id}
@@ -197,50 +462,68 @@ export const OwnerAnalyticsView: React.FC = () => {
         </div>
       )}
 
-      {/* 6 KPI Statistic Cards (Vehicle Counts + Income) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
+      {/* 8 Live Business KPI Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         {[
           {
-            title: 'Total Combined Income',
-            value: totals ? formatPkr(totals.totalIncome) : 'Rs. 0',
-            prevVal: prev ? `Prev period: ${formatPkr(prev.totalIncome)}` : '',
-            delta: totalIncDelta,
-            highlight: true,
-          },
-          {
-            title: 'Car Parking Income',
-            value: totals ? formatPkr(totals.carIncome) : 'Rs. 0',
-            prevVal: prev ? `Prev period: ${formatPkr(prev.carIncome)}` : '',
-            delta: carIncDelta,
+            title: 'Total Cars Today',
+            value: live ? live.todayCars.toLocaleString('en-PK') : '0',
+            sub: totals ? `Selected period: ${totals.carCount.toLocaleString('en-PK')} cars` : 'Today PKT',
             highlight: false,
+            delta: null,
           },
           {
-            title: 'Motorcycle Parking Income',
-            value: totals ? formatPkr(totals.motorcycleIncome) : 'Rs. 0',
-            prevVal: prev ? `Prev period: ${formatPkr(prev.motorcycleIncome)}` : '',
-            delta: motoIncDelta,
+            title: 'Total Motorcycles Today',
+            value: live ? live.todayMotorcycles.toLocaleString('en-PK') : '0',
+            sub: totals
+              ? `Selected period: ${totals.motorcycleCount.toLocaleString('en-PK')} bikes`
+              : 'Today PKT',
             highlight: false,
+            delta: null,
           },
           {
-            title: 'Total Vehicles Entered',
-            value: totals ? totals.totalVehicles.toLocaleString('en-PK') : '0',
-            prevVal: prev ? `Prev period: ${prev.totalVehicles.toLocaleString('en-PK')}` : '',
+            title: 'Total Vehicles Today',
+            value: live ? live.todayVehicles.toLocaleString('en-PK') : '0',
+            sub: totals ? `Period vehicles: ${totals.totalVehicles.toLocaleString('en-PK')}` : 'Cars + Motorcycles',
+            highlight: false,
             delta: totalVehDelta,
-            highlight: false,
           },
           {
-            title: 'Total Cars Entered',
-            value: totals ? totals.carCount.toLocaleString('en-PK') : '0',
-            prevVal: prev ? `Prev period: ${prev.carCount.toLocaleString('en-PK')}` : '',
-            delta: carDelta,
-            highlight: false,
+            title: 'Total Income Today',
+            value: live ? formatPkr(live.todayIncome) : 'Rs. 0',
+            sub: live
+              ? `Cars ${formatPkr(live.todayCarIncome)} · Bikes ${formatPkr(live.todayMotorcycleIncome)}`
+              : 'Today collection',
+            highlight: true,
+            delta: totalIncDelta,
           },
           {
-            title: 'Total Motorcycles Entered',
-            value: totals ? totals.motorcycleCount.toLocaleString('en-PK') : '0',
-            prevVal: prev ? `Prev period: ${prev.motorcycleCount.toLocaleString('en-PK')}` : '',
-            delta: motoDelta,
+            title: 'Total Car Income',
+            value: totals ? formatPkr(totals.carIncome) : 'Rs. 0',
+            sub: live ? `All-time Car: ${formatPkr(live.overallCarIncome)}` : 'Selected period',
             highlight: false,
+            delta: carIncDelta,
+          },
+          {
+            title: 'Total Motorcycle Income',
+            value: totals ? formatPkr(totals.motorcycleIncome) : 'Rs. 0',
+            sub: live ? `All-time Bike: ${formatPkr(live.overallMotorcycleIncome)}` : 'Selected period',
+            highlight: false,
+            delta: motoIncDelta,
+          },
+          {
+            title: 'Total Monthly Income',
+            value: live ? formatPkr(live.monthIncome) : 'Rs. 0',
+            sub: 'Current calendar month (PKT)',
+            highlight: false,
+            delta: null,
+          },
+          {
+            title: 'Overall Income',
+            value: live ? formatPkr(live.overallIncome) : 'Rs. 0',
+            sub: totals ? `Selected period: ${formatPkr(totals.totalIncome)}` : 'Cumulative total',
+            highlight: true,
+            delta: null,
           },
         ].map((card) => (
           <div
@@ -280,13 +563,13 @@ export const OwnerAnalyticsView: React.FC = () => {
               {loading && !data ? '—' : card.value}
             </div>
             <div className={`text-xs mt-1.5 font-mono tabular-nums ${card.highlight ? 'text-slate-300' : 'text-slate-500'}`}>
-              {card.prevVal}
+              {card.sub}
             </div>
           </div>
         ))}
       </div>
 
-      {/* Charts Grid: Bar Chart (Income by Category) + Line Chart (Daily Traffic & Income) */}
+      {/* Charts Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="bg-white border border-slate-200 rounded-xl p-6">
           <div className="mb-4">
@@ -360,15 +643,41 @@ export const OwnerAnalyticsView: React.FC = () => {
         </div>
       </div>
 
-      {/* Daily, Monthly & Staff Breakdown Tables */}
+      {/* Report Tables: Combined Financial, Car Report, Motorcycle Report, Staff Collection */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-4">
-          <h2 className="text-base font-bold text-[#0B192C]">Detailed Summary Tables</h2>
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+          <div className="flex flex-wrap items-center gap-3">
+            <h2 className="text-base font-bold text-[#0B192C]">Detailed Reports</h2>
+            {reportTab !== 'staff' && (
+              <div className="inline-flex rounded-md border border-slate-200 bg-slate-50 p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setSeriesView('daily')}
+                  className={`px-2.5 py-1 rounded font-semibold cursor-pointer ${
+                    seriesView === 'daily' ? 'bg-white text-[#0B192C] shadow-sm' : 'text-slate-500'
+                  }`}
+                >
+                  Daily
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSeriesView('monthly')}
+                  className={`px-2.5 py-1 rounded font-semibold cursor-pointer ${
+                    seriesView === 'monthly' ? 'bg-white text-[#0B192C] shadow-sm' : 'text-slate-500'
+                  }`}
+                >
+                  Monthly
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
             {(
               [
-                { id: 'daily', label: 'Daily Report' },
-                { id: 'monthly', label: 'Monthly Report' },
+                { id: 'combined', label: 'Combined Financial' },
+                { id: 'car', label: 'Car Report' },
+                { id: 'motorcycle', label: 'Motorcycle Report' },
                 { id: 'staff', label: 'Staff Collection' },
               ] as const
             ).map((tab) => (
@@ -421,13 +730,79 @@ export const OwnerAnalyticsView: React.FC = () => {
               </tbody>
             </table>
           </div>
+        ) : reportTab === 'car' ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-slate-50 text-xs text-slate-500 border-b border-slate-100">
+                <tr>
+                  <th className="text-left font-semibold px-5 py-3">
+                    {seriesView === 'monthly' ? 'Month' : 'Date (PKT)'}
+                  </th>
+                  <th className="text-right font-semibold px-5 py-3">Total Cars</th>
+                  <th className="text-right font-semibold px-5 py-3">Car Income</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {activeSeries.length > 0 ? (
+                  activeSeries.map((row) => (
+                    <tr key={row.dateKey} className="hover:bg-slate-50">
+                      <td className="px-5 py-3 font-mono font-semibold text-[#0B192C]">{row.label}</td>
+                      <td className="px-5 py-3 text-right font-mono font-bold tabular-nums">{row.carCount}</td>
+                      <td className="px-5 py-3 text-right font-mono font-bold text-[#0B192C] tabular-nums">
+                        {formatPkr(row.carIncome)}
+                      </td>
+                    </tr>
+                  ))
+                ) : (
+                  <tr>
+                    <td colSpan={3} className="px-5 py-8 text-center text-slate-500">
+                      No car transactions recorded for this period.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        ) : reportTab === 'motorcycle' ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-slate-50 text-xs text-slate-500 border-b border-slate-100">
+                <tr>
+                  <th className="text-left font-semibold px-5 py-3">
+                    {seriesView === 'monthly' ? 'Month' : 'Date (PKT)'}
+                  </th>
+                  <th className="text-right font-semibold px-5 py-3">Total Motorcycles</th>
+                  <th className="text-right font-semibold px-5 py-3">Motorcycle Income</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {activeSeries.length > 0 ? (
+                  activeSeries.map((row) => (
+                    <tr key={row.dateKey} className="hover:bg-slate-50">
+                      <td className="px-5 py-3 font-mono font-semibold text-[#0B192C]">{row.label}</td>
+                      <td className="px-5 py-3 text-right font-mono font-bold tabular-nums">{row.motorcycleCount}</td>
+                      <td className="px-5 py-3 text-right font-mono font-bold text-[#0B192C] tabular-nums">
+                        {formatPkr(row.motorcycleIncome)}
+                      </td>
+                    </tr>
+                  ))
+                ) : (
+                  <tr>
+                    <td colSpan={3} className="px-5 py-8 text-center text-slate-500">
+                      No motorcycle transactions recorded for this period.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="bg-slate-50 text-xs text-slate-500 border-b border-slate-100">
                 <tr>
                   <th className="text-left font-semibold px-5 py-3">
-                    {reportTab === 'daily' ? 'Date (PKT)' : 'Month'}
+                    {seriesView === 'monthly' ? 'Month' : 'Date (PKT)'}
                   </th>
                   <th className="text-right font-semibold px-5 py-3">Cars</th>
                   <th className="text-right font-semibold px-5 py-3">Car Income</th>
@@ -438,8 +813,8 @@ export const OwnerAnalyticsView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {(reportTab === 'daily' ? data?.dailySeries : data?.monthlySeries)?.length ? (
-                  (reportTab === 'daily' ? data!.dailySeries : data!.monthlySeries).map((row) => (
+                {activeSeries.length > 0 ? (
+                  activeSeries.map((row) => (
                     <tr key={row.dateKey} className="hover:bg-slate-50">
                       <td className="px-5 py-3 font-mono font-semibold text-[#0B192C]">{row.label}</td>
                       <td className="px-5 py-3 text-right font-mono tabular-nums">{row.carCount}</td>

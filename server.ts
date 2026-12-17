@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { backup } from 'node:sqlite';
@@ -7,10 +8,23 @@ import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import { hashSecret, hashToken, signSessionToken, verifySecret, verifySessionToken } from './server/auth.ts';
-import { db, recordLoginAttempt, writeAuditLog } from './server/db.ts';
+import { db, enqueueDriveSync, getDataResetAt, recordLoginAttempt, setAppMeta, withImmediateTx, writeAuditLog } from './server/db.ts';
+import {
+  DriveApiError,
+  executeRecordsRestore,
+  getDriveBackupStatusSummary,
+  listDriveBackupFiles,
+  previewDriveBackupRestore,
+  previewParsedRestore,
+  runManualDriveBackup,
+  syncPendingDatesToDrive,
+  verifyDriveConnection,
+} from './server/driveService.ts';
 import {
   EMPTY_STAFF_PERMISSIONS,
   FULL_OWNER_PERMISSIONS,
+  type HistoryDatePreset,
+  type HistorySortOption,
   type StaffDepartment,
   type StaffPermissionKey,
   type StaffPermissions,
@@ -137,21 +151,6 @@ function getClientIp(req: Request): string {
   return String(req.ip || req.socket.remoteAddress || '').slice(0, 64);
 }
 
-function getEnvOwnerConfig(): { username: string; password: string } | null {
-  const username = (process.env.OWNER_USERNAME || '').trim();
-  const password = process.env.OWNER_PASSWORD || '';
-  if (username && password) {
-    return { username, password };
-  }
-  return null;
-}
-
-function safeEqualText(a: string, b: string): boolean {
-  const hashA = crypto.createHash('sha256').update(a).digest();
-  const hashB = crypto.createHash('sha256').update(b).digest();
-  return crypto.timingSafeEqual(hashA, hashB);
-}
-
 function mapSettingsRow(row: Record<string, unknown>) {
   return {
     businessName: String(row.business_name),
@@ -165,6 +164,14 @@ function mapSettingsRow(row: Record<string, unknown>) {
     printerPaperWidth: String(row.printer_paper_width) as '80mm' | '58mm',
     printerMode: String(row.printer_mode) as 'browser_auto' | 'local_bridge' | 'qz_tray' | 'web_serial' | 'preview_only',
     qzPrinterName: String(row.qz_printer_name),
+    receiptHeader: String(row.receipt_header || 'PARKING RECEIPT'),
+    receiptFooter: String(row.receipt_footer || 'Thankyou For parking'),
+    receiptShowCharges: row.receipt_show_charges === undefined ? true : Boolean(Number(row.receipt_show_charges)),
+    carTokenStart: Math.max(1, Number(row.car_token_start || 1)),
+    motorcycleTokenStart: Math.max(1, Number(row.motorcycle_token_start || 1)),
+    carTokenPrefix: String(row.car_token_prefix || 'C'),
+    motorcycleTokenPrefix: String(row.motorcycle_token_prefix || 'M'),
+    tokenResetDaily: row.token_reset_daily === undefined ? true : Boolean(Number(row.token_reset_daily)),
     updatedAt: String(row.updated_at),
   };
 }
@@ -186,6 +193,11 @@ function mapEntryRow(row: Record<string, unknown>) {
     staffName: String(row.staff_name),
     syncStatus: String(row.sync_status) as 'synced' | 'reconciled',
     deviceId: String(row.device_id),
+    driveSyncStatus: row.drive_sync_status
+      ? (String(row.drive_sync_status) as 'pending' | 'syncing' | 'synced' | 'failed')
+      : null,
+    driveSyncedAt: row.drive_synced_at ? String(row.drive_synced_at) : null,
+    driveLastError: row.drive_last_error ? String(row.drive_last_error) : null,
     isDeleted: Boolean(row.is_deleted),
     editCount: Number(row.edit_count || 0),
     hasUndoableEdit: Boolean(row.has_undoable_edit),
@@ -224,6 +236,273 @@ function shiftDateStr(dateStr: string, deltaDays: number): string {
   return dt.toISOString().slice(0, 10);
 }
 
+function resolvePktPresetRange(
+  presetRaw: string,
+  customStart: string,
+  customEnd: string,
+  exactDate: string
+): { startDate: string; endDate: string } {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(exactDate)) {
+    return { startDate: exactDate, endDate: exactDate };
+  }
+  const todayPkt = getPktDateStr();
+  const preset = (presetRaw || '').trim() as HistoryDatePreset | '';
+
+  if (preset === 'today') {
+    return { startDate: todayPkt, endDate: todayPkt };
+  }
+  if (preset === 'yesterday') {
+    const y = shiftDateStr(todayPkt, -1);
+    return { startDate: y, endDate: y };
+  }
+  if (preset === 'last7days') {
+    return { startDate: shiftDateStr(todayPkt, -6), endDate: todayPkt };
+  }
+  if (preset === 'last30days') {
+    return { startDate: shiftDateStr(todayPkt, -29), endDate: todayPkt };
+  }
+  if (preset === 'lastWeek') {
+    const dt = new Date(`${todayPkt}T00:00:00Z`);
+    const daysSinceMon = (dt.getUTCDay() + 6) % 7;
+    const thisMon = shiftDateStr(todayPkt, -daysSinceMon);
+    return { startDate: shiftDateStr(thisMon, -7), endDate: shiftDateStr(thisMon, -1) };
+  }
+  if (preset === 'thisMonth') {
+    return { startDate: `${todayPkt.slice(0, 7)}-01`, endDate: todayPkt };
+  }
+  if (preset === 'lastMonth') {
+    const [y, m] = todayPkt.split('-').map(Number);
+    const prevM = m === 1 ? 12 : m - 1;
+    const prevY = m === 1 ? y - 1 : y;
+    const lastDay = new Date(Date.UTC(prevY, prevM, 0)).getUTCDate();
+    return {
+      startDate: `${prevY}-${String(prevM).padStart(2, '0')}-01`,
+      endDate: `${prevY}-${String(prevM).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`,
+    };
+  }
+  if (preset === 'thisYear') {
+    return { startDate: `${todayPkt.slice(0, 4)}-01-01`, endDate: todayPkt };
+  }
+  if (preset === 'lastYear') {
+    const prevYear = Number(todayPkt.slice(0, 4)) - 1;
+    return { startDate: `${prevYear}-01-01`, endDate: `${prevYear}-12-31` };
+  }
+  if (preset === 'all') {
+    return { startDate: '', endDate: '' };
+  }
+
+  let s = /^\d{4}-\d{2}-\d{2}$/.test(customStart) ? customStart : '';
+  let e = /^\d{4}-\d{2}-\d{2}$/.test(customEnd) ? customEnd : '';
+  if (s && e && s > e) {
+    const tmp = s;
+    s = e;
+    e = tmp;
+  }
+  return { startDate: s, endDate: e };
+}
+
+function executeHistoryQuery(params: {
+  search: string;
+  vehicleType: string;
+  staffId: string;
+  datePreset: string;
+  startDate: string;
+  endDate: string;
+  exactDate: string;
+  startTime: string;
+  endTime: string;
+  includeDeleted: boolean;
+  sort: string;
+  limit: number;
+  offset: number;
+  financialAllowed: boolean;
+  scopedDepartment?: 'car' | 'motorcycle' | null;
+}) {
+  const { startDate, endDate } = resolvePktPresetRange(
+    params.datePreset,
+    params.startDate,
+    params.endDate,
+    params.exactDate
+  );
+
+  const whereClauses: string[] = [];
+  const sqlParams: Array<string | number> = [];
+
+  if (!params.includeDeleted) {
+    whereClauses.push('COALESCE(pe.is_deleted, 0) = 0');
+  }
+  if (params.scopedDepartment) {
+    whereClauses.push('pe.vehicle_type = ?');
+    sqlParams.push(params.scopedDepartment);
+  } else if (params.vehicleType === 'car' || params.vehicleType === 'motorcycle') {
+    whereClauses.push('pe.vehicle_type = ?');
+    sqlParams.push(params.vehicleType);
+  }
+  if (params.staffId && params.staffId !== 'all' && /^\d+$/.test(params.staffId)) {
+    whereClauses.push('pe.staff_id = ?');
+    sqlParams.push(Number(params.staffId));
+  }
+  if (startDate) {
+    whereClauses.push('pe.entry_pkt_date >= ?');
+    sqlParams.push(startDate);
+  }
+  if (endDate) {
+    whereClauses.push('pe.entry_pkt_date <= ?');
+    sqlParams.push(endDate);
+  }
+
+  const startTime = /^\d{2}:\d{2}$/.test(params.startTime) ? params.startTime : '';
+  const endTime = /^\d{2}:\d{2}$/.test(params.endTime) ? params.endTime : '';
+  const pktTimeExpr = "substr(time(pe.entry_datetime, '+5 hours'), 1, 5)";
+  if (startTime && endTime) {
+    if (startTime <= endTime) {
+      whereClauses.push(`(${pktTimeExpr} >= ? AND ${pktTimeExpr} <= ?)`);
+      sqlParams.push(startTime, endTime);
+    } else {
+      whereClauses.push(`(${pktTimeExpr} >= ? OR ${pktTimeExpr} <= ?)`);
+      sqlParams.push(startTime, endTime);
+    }
+  } else if (startTime) {
+    whereClauses.push(`${pktTimeExpr} >= ?`);
+    sqlParams.push(startTime);
+  } else if (endTime) {
+    whereClauses.push(`${pktTimeExpr} <= ?`);
+    sqlParams.push(endTime);
+  }
+
+  const cleanSearch = params.search.trim().toUpperCase();
+  if (cleanSearch) {
+    const cleanToken = cleanSearch.replace(/^#/, '');
+    const dmyMatch = cleanSearch.match(/^(\d{2})-(\d{2})-(\d{4})$/);
+    const isoFromDmy = dmyMatch ? `${dmyMatch[3]}-${dmyMatch[2]}-${dmyMatch[1]}` : null;
+    if (isoFromDmy) {
+      whereClauses.push(
+        '(UPPER(pe.vehicle_registration) LIKE ? OR UPPER(pe.ticket_number) LIKE ? OR pe.entry_pkt_date = ?)'
+      );
+      sqlParams.push(`%${cleanSearch}%`, `%${cleanSearch}%`, isoFromDmy);
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(cleanSearch)) {
+      whereClauses.push(
+        '(UPPER(pe.vehicle_registration) LIKE ? OR UPPER(pe.ticket_number) LIKE ? OR pe.entry_pkt_date = ?)'
+      );
+      sqlParams.push(`%${cleanSearch}%`, `%${cleanSearch}%`, cleanSearch);
+    } else if (/^\d+$/.test(cleanToken)) {
+      whereClauses.push(
+        '(UPPER(pe.vehicle_registration) LIKE ? OR UPPER(pe.ticket_number) LIKE ? OR CAST(pe.daily_token_number AS TEXT) = ?)'
+      );
+      sqlParams.push(`%${cleanSearch}%`, `%${cleanSearch}%`, cleanToken);
+    } else {
+      whereClauses.push('(UPPER(pe.vehicle_registration) LIKE ? OR UPPER(pe.ticket_number) LIKE ?)');
+      sqlParams.push(`%${cleanSearch}%`, `%${cleanSearch}%`);
+    }
+  }
+
+  const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+  const sort = (params.sort || 'date_desc') as HistorySortOption;
+  let orderBySql = 'pe.entry_datetime DESC, pe.id DESC';
+  if (sort === 'date_asc') {
+    orderBySql = 'pe.entry_datetime ASC, pe.id ASC';
+  } else if (sort === 'token_desc') {
+    orderBySql = 'pe.daily_token_number DESC, pe.entry_datetime DESC';
+  } else if (sort === 'token_asc') {
+    orderBySql = 'pe.daily_token_number ASC, pe.entry_datetime ASC';
+  }
+
+  const summaryRow = db
+    .prepare(
+      `SELECT
+         COUNT(*) as total_count,
+         COALESCE(SUM(CASE WHEN pe.vehicle_type = 'car' THEN 1 ELSE 0 END), 0) as car_count,
+         COALESCE(SUM(CASE WHEN pe.vehicle_type = 'motorcycle' THEN 1 ELSE 0 END), 0) as motorcycle_count,
+         COALESCE(SUM(CASE WHEN COALESCE(pe.is_deleted, 0) = 0 THEN pe.parking_amount ELSE 0 END), 0) as total_amount,
+         COALESCE(SUM(CASE WHEN COALESCE(pe.is_deleted, 0) = 0 AND pe.vehicle_type = 'car' THEN pe.parking_amount ELSE 0 END), 0) as car_amount,
+         COALESCE(SUM(CASE WHEN COALESCE(pe.is_deleted, 0) = 0 AND pe.vehicle_type = 'motorcycle' THEN pe.parking_amount ELSE 0 END), 0) as motorcycle_amount
+       FROM parking_entries pe ${whereSql}`
+    )
+    .get(...sqlParams) as Record<string, unknown>;
+
+  const totalCount = Number(summaryRow.total_count || 0);
+  const pageSize = Math.max(1, params.limit);
+  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+  const page = Math.floor(params.offset / pageSize) + 1;
+
+  const rows = db
+    .prepare(
+      `SELECT pe.*,
+              dsq.status as drive_sync_status,
+              dsq.synced_at as drive_synced_at,
+              dsq.last_error as drive_last_error
+       FROM parking_entries pe
+       LEFT JOIN drive_sync_queue dsq ON dsq.client_entry_id = pe.client_entry_id
+       ${whereSql}
+       ORDER BY ${orderBySql}
+       LIMIT ? OFFSET ?`
+    )
+    .all(...sqlParams, params.limit, params.offset) as Array<Record<string, unknown>>;
+
+  // Period summaries (Daily, Weekly, Monthly, Yearly) scoped by department if staff
+  const todayPkt = getPktDateStr();
+  const weekStart = shiftDateStr(todayPkt, -6);
+  const monthStart = `${todayPkt.slice(0, 7)}-01`;
+  const yearStart = `${todayPkt.slice(0, 4)}-01-01`;
+
+  const queryPeriodTotals = (pStart: string, pEnd: string) => {
+    const pWhere = ['COALESCE(is_deleted, 0) = 0', 'entry_pkt_date BETWEEN ? AND ?'];
+    const pParams: Array<string> = [pStart, pEnd];
+    if (params.scopedDepartment) {
+      pWhere.push('vehicle_type = ?');
+      pParams.push(params.scopedDepartment);
+    }
+    const r = db
+      .prepare(
+        `SELECT
+           COUNT(*) as cnt,
+           COALESCE(SUM(CASE WHEN vehicle_type = 'car' THEN 1 ELSE 0 END), 0) as car_cnt,
+           COALESCE(SUM(CASE WHEN vehicle_type = 'motorcycle' THEN 1 ELSE 0 END), 0) as moto_cnt,
+           COALESCE(SUM(parking_amount), 0) as amt
+         FROM parking_entries WHERE ${pWhere.join(' AND ')}`
+      )
+      .get(...pParams) as Record<string, unknown>;
+    return {
+      count: Number(r.cnt || 0),
+      carCount: Number(r.car_cnt || 0),
+      motorcycleCount: Number(r.moto_cnt || 0),
+      amount: params.financialAllowed ? Number(r.amt || 0) : 0,
+    };
+  };
+
+  const dailyTotals = queryPeriodTotals(todayPkt, todayPkt);
+  const weeklyTotals = queryPeriodTotals(weekStart, todayPkt);
+  const monthlyTotals = queryPeriodTotals(monthStart, todayPkt);
+  const yearlyTotals = queryPeriodTotals(yearStart, todayPkt);
+
+  return {
+    totalCount,
+    carCount: Number(summaryRow.car_count || 0),
+    motorcycleCount: Number(summaryRow.motorcycle_count || 0),
+    totalAmount: params.financialAllowed ? Number(summaryRow.total_amount || 0) : 0,
+    carAmount: params.financialAllowed ? Number(summaryRow.car_amount || 0) : 0,
+    motorcycleAmount: params.financialAllowed ? Number(summaryRow.motorcycle_amount || 0) : 0,
+    page,
+    pageSize,
+    totalPages,
+    startDate,
+    endDate,
+    records: rows.map((r) => {
+      const mapped = mapEntryRow(r);
+      if (!params.financialAllowed) {
+        return { ...mapped, parkingAmount: 0 };
+      }
+      return mapped;
+    }),
+    periodSummaries: {
+      daily: { ...dailyTotals, date: todayPkt },
+      weekly: { ...weeklyTotals, startDate: weekStart, endDate: todayPkt },
+      monthly: { ...monthlyTotals, startDate: monthStart, endDate: todayPkt },
+      yearly: { ...yearlyTotals, startDate: yearStart, endDate: todayPkt },
+    },
+  };
+}
+
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const authHeader = req.headers.authorization || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -244,6 +523,12 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
   const role = String(userRow.role) as 'owner' | 'staff';
   const department =
     role === 'staff' ? ((String(userRow.department || 'car') as StaffDepartment)) : null;
+
+  if (role === 'staff' && department && !isDepartmentPanelEnabled(department)) {
+    res.status(401).json({ error: 'Access to this department panel has been disabled by the Admin.' });
+    return;
+  }
+
   const permissions = role === 'owner' ? { ...FULL_OWNER_PERMISSIONS } : getStaffPermissions(Number(userRow.id));
 
   req.user = {
@@ -297,19 +582,131 @@ function requirePermission(permission: StaffPermissionKey) {
   };
 }
 
-function isStaffPinInUse(pin: string, excludeUserId?: number): boolean {
-  const staffRows = db
-    .prepare("SELECT id, pin_hash FROM users WHERE role = 'staff' AND pin_hash IS NOT NULL AND revoked_at IS NULL")
-    .all() as Array<Record<string, unknown>>;
-  for (const row of staffRows) {
-    if (excludeUserId !== undefined && Number(row.id) === excludeUserId) {
-      continue;
-    }
-    if (verifySecret(pin, String(row.pin_hash))) {
-      return true;
+function isDepartmentPanelEnabled(department: StaffDepartment): boolean {
+  if (department === 'both') {
+    return isDepartmentPanelEnabled('car') || isDepartmentPanelEnabled('motorcycle');
+  }
+  const row = db
+    .prepare('SELECT is_enabled FROM department_panels WHERE department = ?')
+    .get(department) as { is_enabled?: number } | undefined;
+  if (!row) return true;
+  return Number(row.is_enabled) === 1;
+}
+
+function getDepartmentPanelRow(department: StaffDepartment): Record<string, unknown> | undefined {
+  return db
+    .prepare('SELECT * FROM department_panels WHERE department = ?')
+    .get(department) as Record<string, unknown> | undefined;
+}
+
+function formatDepartmentPanelStatus(department: StaffDepartment) {
+  const row = getDepartmentPanelRow(department);
+  const staffId = row?.staff_id ? Number(row.staff_id) : null;
+  const staffRow = staffId
+    ? (db
+        .prepare("SELECT id, username, full_name FROM users WHERE id = ? AND role = 'staff' AND revoked_at IS NULL")
+        .get(staffId) as { id: number; username: string; full_name: string } | undefined)
+    : undefined;
+
+  return {
+    department,
+    isEnabled: row ? Number(row.is_enabled) === 1 : true,
+    hasPassword: Boolean(row?.password_hash),
+    updatedAt: row?.updated_at ? String(row.updated_at) : new Date().toISOString(),
+    linkedStaffId: staffRow ? Number(staffRow.id) : null,
+    linkedStaffName: staffRow ? String(staffRow.full_name) : null,
+  };
+}
+
+function ensureDepartmentPanelStaff(
+  department: StaffDepartment,
+  passwordHashForCreate?: string | null
+): Record<string, unknown> {
+  const panel = getDepartmentPanelRow(department);
+  if (panel?.staff_id) {
+    const existing = db
+      .prepare("SELECT * FROM users WHERE id = ? AND role = 'staff' AND department = ? AND revoked_at IS NULL")
+      .get(Number(panel.staff_id), department) as Record<string, unknown> | undefined;
+    if (existing) {
+      const permRow = db.prepare('SELECT staff_id FROM staff_permissions WHERE staff_id = ?').get(Number(existing.id));
+      if (!permRow) {
+        upsertStaffPermissions(Number(existing.id), {
+          ...EMPTY_STAFF_PERMISSIONS,
+          viewDashboard: true,
+          addEntry: true,
+          printReceipts: true,
+        });
+      }
+      return existing;
     }
   }
-  return false;
+
+  const fallbackExisting = db
+    .prepare(
+      `SELECT * FROM users
+       WHERE role = 'staff' AND department = ? AND revoked_at IS NULL
+       ORDER BY is_active DESC, id ASC
+       LIMIT 1`
+    )
+    .get(department) as Record<string, unknown> | undefined;
+
+  const now = new Date().toISOString();
+  if (fallbackExisting) {
+    const permRow = db
+      .prepare('SELECT staff_id FROM staff_permissions WHERE staff_id = ?')
+      .get(Number(fallbackExisting.id));
+    if (!permRow) {
+      upsertStaffPermissions(Number(fallbackExisting.id), {
+        ...EMPTY_STAFF_PERMISSIONS,
+        viewDashboard: true,
+        addEntry: true,
+        printReceipts: true,
+      });
+    }
+    db.prepare('UPDATE department_panels SET staff_id = ?, updated_at = ? WHERE department = ?').run(
+      Number(fallbackExisting.id),
+      now,
+      department
+    );
+    return fallbackExisting;
+  }
+
+  let baseUsername = department === 'car' ? 'car_panel' : 'motorcycle_panel';
+  let candidateUsername = baseUsername;
+  let suffix = 1;
+  while (db.prepare('SELECT id FROM users WHERE username = ?').get(candidateUsername)) {
+    suffix++;
+    candidateUsername = `${baseUsername}_${suffix}`;
+  }
+  const fullName = department === 'car' ? 'Car Parking Staff' : 'Motorcycle Parking Staff';
+  const storedHash =
+    passwordHashForCreate ||
+    (panel?.password_hash ? String(panel.password_hash) : hashSecret(crypto.randomBytes(24).toString('hex')));
+
+  const insertRes = db
+    .prepare(
+      `INSERT INTO users (username, full_name, password_hash, pin_hash, role, department, is_active, created_at, updated_at)
+       VALUES (?, ?, ?, NULL, 'staff', ?, 1, ?, ?)`
+    )
+    .run(candidateUsername, fullName, storedHash, department, now, now);
+
+  const newStaffId = Number(insertRes.lastInsertRowid);
+  upsertStaffPermissions(newStaffId, {
+    ...EMPTY_STAFF_PERMISSIONS,
+    viewDashboard: true,
+    addEntry: true,
+    printReceipts: true,
+  });
+
+  db.prepare(
+    `INSERT INTO department_panels (department, password_hash, is_enabled, staff_id, updated_at)
+     VALUES (?, ?, 1, ?, ?)
+     ON CONFLICT(department) DO UPDATE SET
+       staff_id = excluded.staff_id,
+       updated_at = excluded.updated_at`
+  ).run(department, panel?.password_hash ? String(panel.password_hash) : null, newStaffId, now);
+
+  return db.prepare('SELECT * FROM users WHERE id = ?').get(newStaffId) as Record<string, unknown>;
 }
 
 type RealtimeEventType =
@@ -317,8 +714,10 @@ type RealtimeEventType =
   | 'entry_updated'
   | 'entry_deleted'
   | 'entries_synced'
+  | 'drive_sync_updated'
   | 'settings_updated'
   | 'data_cleared'
+  | 'day_rollover'
   | 'staff_updated'
   | 'permissions_updated';
 
@@ -348,10 +747,188 @@ function broadcastRealtimeEvent(type: RealtimeEventType, payload: Record<string,
   }
 }
 
+const PKT_FIXED_OFFSET_MS = 5 * 60 * 60 * 1000;
+
+function msUntilNextPktMidnight(): number {
+  const nowMs = Date.now();
+  const pktDayIndex = Math.floor((nowMs + PKT_FIXED_OFFSET_MS) / 86400000);
+  const nextMidnightUtcMs = (pktDayIndex + 1) * 86400000 - PKT_FIXED_OFFSET_MS;
+  return Math.max(250, nextMidnightUtcMs - nowMs + 150);
+}
+
+/**
+ * Automatic PKT (Asia/Karachi) midnight rollover engine.
+ * - Preserves ALL historical parking_entries, staff accounts, passwords, and settings untouched.
+ * - Records completed previous day totals into daily_archives.
+ * - Ensures daily_token_counters for the new PKT day starts cleanly at 0 (or max existing if already entered).
+ * - Broadcasts 'day_rollover' over SSE when transitioning across PKT calendar days.
+ */
+function ensurePktMidnightRollover(reason: 'startup' | 'scheduled_midnight' | 'request_guard'): {
+  rolledOver: boolean;
+  pktDate: string;
+  previousPktDate: string | null;
+} {
+  const currentPktDate = getPktDateStr();
+  const quickMeta = db
+    .prepare("SELECT value FROM app_meta WHERE key = 'last_pkt_rollover_date'")
+    .get() as { value?: string } | undefined;
+
+  if (quickMeta?.value === currentPktDate) {
+    return { rolledOver: false, pktDate: currentPktDate, previousPktDate: null };
+  }
+
+  const outcome = withImmediateTx(() => {
+    const metaRow = db
+      .prepare("SELECT value FROM app_meta WHERE key = 'last_pkt_rollover_date'")
+      .get() as { value?: string } | undefined;
+    const prevDate = metaRow?.value ? String(metaRow.value) : null;
+
+    if (prevDate === currentPktDate) {
+      return { rolledOver: false, previousPktDate: null as string | null, archivedDates: [] as string[] };
+    }
+
+    const nowIso = new Date().toISOString();
+    const unarchivedRows = db
+      .prepare(
+        `SELECT DISTINCT entry_pkt_date
+         FROM parking_entries
+         WHERE entry_pkt_date < ?
+           AND entry_pkt_date NOT IN (SELECT archive_date FROM daily_archives)
+         ORDER BY entry_pkt_date ASC`
+      )
+      .all(currentPktDate) as Array<{ entry_pkt_date: string }>;
+
+    const datesToArchive = new Set<string>(unarchivedRows.map((r) => String(r.entry_pkt_date)));
+    if (prevDate && prevDate < currentPktDate) {
+      datesToArchive.add(prevDate);
+    }
+
+    const archivedDates: string[] = [];
+    for (const dateKey of Array.from(datesToArchive).sort()) {
+      const stats = db
+        .prepare(
+          `SELECT
+             COALESCE(SUM(CASE WHEN vehicle_type = 'car' THEN 1 ELSE 0 END), 0) as car_count,
+             COALESCE(SUM(CASE WHEN vehicle_type = 'motorcycle' THEN 1 ELSE 0 END), 0) as motorcycle_count,
+             COUNT(*) as total_vehicles,
+             COALESCE(SUM(CASE WHEN vehicle_type = 'car' THEN parking_amount ELSE 0 END), 0) as car_income,
+             COALESCE(SUM(CASE WHEN vehicle_type = 'motorcycle' THEN parking_amount ELSE 0 END), 0) as motorcycle_income,
+             COALESCE(SUM(parking_amount), 0) as total_income
+           FROM parking_entries
+           WHERE entry_pkt_date = ? AND COALESCE(is_deleted, 0) = 0`
+        )
+        .get(dateKey) as Record<string, unknown>;
+
+      db.prepare(
+        `INSERT INTO daily_archives (
+           archive_date, car_count, motorcycle_count, total_vehicles,
+           car_income, motorcycle_income, total_income, archived_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(archive_date) DO UPDATE SET
+           car_count = excluded.car_count,
+           motorcycle_count = excluded.motorcycle_count,
+           total_vehicles = excluded.total_vehicles,
+           car_income = excluded.car_income,
+           motorcycle_income = excluded.motorcycle_income,
+           total_income = excluded.total_income,
+           archived_at = excluded.archived_at`
+      ).run(
+        dateKey,
+        Number(stats.car_count || 0),
+        Number(stats.motorcycle_count || 0),
+        Number(stats.total_vehicles || 0),
+        Number(stats.car_income || 0),
+        Number(stats.motorcycle_income || 0),
+        Number(stats.total_income || 0),
+        nowIso
+      );
+      archivedDates.push(dateKey);
+    }
+
+    const settingsRow = db
+      .prepare('SELECT token_reset_daily FROM settings WHERE id = 1')
+      .get() as { token_reset_daily?: number } | undefined;
+    const tokenResetDaily =
+      settingsRow?.token_reset_daily === undefined ? true : Boolean(Number(settingsRow.token_reset_daily));
+
+    if (tokenResetDaily) {
+      for (const vType of ['car', 'motorcycle'] as const) {
+        const existingMaxRow = db
+          .prepare(
+            'SELECT COALESCE(MAX(daily_token_number), 0) as max_tok FROM parking_entries WHERE token_date = ? AND vehicle_type = ?'
+          )
+          .get(currentPktDate, vType) as { max_tok?: number } | undefined;
+        const maxTok = Number(existingMaxRow?.max_tok || 0);
+        db.prepare(
+          `INSERT INTO daily_token_counters (token_date, vehicle_type, last_assigned_number, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(token_date, vehicle_type) DO UPDATE SET
+             last_assigned_number = MAX(daily_token_counters.last_assigned_number, excluded.last_assigned_number),
+             updated_at = excluded.updated_at`
+        ).run(currentPktDate, vType, maxTok, nowIso);
+      }
+    }
+
+    db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('last_pkt_rollover_date', ?)").run(
+      currentPktDate
+    );
+
+    if (prevDate && prevDate !== currentPktDate) {
+      writeAuditLog(
+        null,
+        'system',
+        'system',
+        'MIDNIGHT_ROLLOVER',
+        `Automatic PKT rollover (${reason}): archived [${archivedDates.join(', ') || prevDate}] permanently and reset daily counters for ${currentPktDate}`
+      );
+    }
+
+    return {
+      rolledOver: Boolean(prevDate && prevDate !== currentPktDate),
+      previousPktDate: prevDate,
+      archivedDates,
+    };
+  });
+
+  if (outcome.rolledOver && outcome.previousPktDate) {
+    broadcastRealtimeEvent('day_rollover', {
+      pktDate: currentPktDate,
+      previousPktDate: outcome.previousPktDate,
+    });
+  }
+
+  return {
+    rolledOver: outcome.rolledOver,
+    pktDate: currentPktDate,
+    previousPktDate: outcome.previousPktDate,
+  };
+}
+
 async function startServer() {
+  ensurePktMidnightRollover('startup');
+
+  let midnightTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleMidnightTimer = () => {
+    if (midnightTimer) clearTimeout(midnightTimer);
+    midnightTimer = setTimeout(() => {
+      ensurePktMidnightRollover('scheduled_midnight');
+      scheduleMidnightTimer();
+    }, msUntilNextPktMidnight());
+    midnightTimer.unref?.();
+  };
+  scheduleMidnightTimer();
+
+  const midnightFallbackInterval = setInterval(() => {
+    const res = ensurePktMidnightRollover('scheduled_midnight');
+    if (res.rolledOver) {
+      scheduleMidnightTimer();
+    }
+  }, 15000);
+  midnightFallbackInterval.unref?.();
+
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '15mb' }));
 
   // Health Check
   app.get('/api/health', (_req, res) => {
@@ -362,28 +939,41 @@ async function startServer() {
     });
   });
 
-  // Bootstrap Status (First-Run Owner Setup)
-  app.get('/api/auth/bootstrap-status', (_req, res) => {
-    const envOwner = getEnvOwnerConfig();
-    const ownerRow = db.prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'owner'").get() as { cnt: number };
-    const staffRow = db
-      .prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'staff' AND revoked_at IS NULL")
-      .get() as { cnt: number };
+  // Public Non-Sensitive Panel Availability Status (Enabled / Password Configured)
+  app.get('/api/auth/panel-status', (_req, res) => {
+    const car = getDepartmentPanelRow('car');
+    const motorcycle = getDepartmentPanelRow('motorcycle');
     res.json({
-      needsInitialSetup: !envOwner && Number(ownerRow.cnt) === 0,
-      hasEnvOwner: Boolean(envOwner),
-      hasStaff: Number(staffRow.cnt) > 0,
+      car: {
+        department: 'car',
+        isEnabled: car ? Number(car.is_enabled) === 1 : true,
+        hasPassword: Boolean(car?.password_hash),
+        updatedAt: car?.updated_at ? String(car.updated_at) : new Date().toISOString(),
+      },
+      motorcycle: {
+        department: 'motorcycle',
+        isEnabled: motorcycle ? Number(motorcycle.is_enabled) === 1 : true,
+        hasPassword: Boolean(motorcycle?.password_hash),
+        updatedAt: motorcycle?.updated_at ? String(motorcycle.updated_at) : new Date().toISOString(),
+      },
     });
   });
 
-  // One-time Initial Setup (locks immediately once an Owner exists or env vars are set)
-  app.post('/api/auth/bootstrap', (req, res) => {
-    const envOwner = getEnvOwnerConfig();
-    if (envOwner) {
-      res.status(403).json({ error: 'Owner credentials are managed via environment variables.' });
-      return;
-    }
+  // Bootstrap Status (First-Run Owner Setup)
+  app.get('/api/auth/bootstrap-status', (_req, res) => {
+    const ownerRow = db.prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'owner' AND is_active = 1 AND revoked_at IS NULL").get() as { cnt: number };
+    const panelRow = db
+      .prepare('SELECT COUNT(*) as cnt FROM department_panels WHERE password_hash IS NOT NULL')
+      .get() as { cnt: number };
+    res.json({
+      needsInitialSetup: Number(ownerRow.cnt) === 0,
+      hasEnvOwner: false,
+      hasStaff: Number(panelRow.cnt) > 0,
+    });
+  });
 
+  // One-time Initial Setup (locks immediately once an Owner exists)
+  app.post('/api/auth/bootstrap', (req, res) => {
     const preCheckOwner = db.prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'owner'").get() as { cnt: number };
     if (Number(preCheckOwner.cnt) > 0) {
       res.status(409).json({ error: 'System is already initialized. Please sign in.' });
@@ -394,11 +984,8 @@ async function startServer() {
       ownerUsername,
       ownerFullName,
       ownerPassword,
-      staffUsername,
-      staffFullName,
-      staffPassword,
-      staffPin,
-      staffDepartment,
+      carPanelPassword,
+      motorcyclePanelPassword,
       carRate,
       motorcycleRate,
     } = req.body || {};
@@ -406,27 +993,19 @@ async function startServer() {
     const cleanOwnerUser = String(ownerUsername || '').trim().toLowerCase();
     const cleanOwnerName = String(ownerFullName || 'Tower Owner').trim();
     const cleanOwnerPass = String(ownerPassword || '');
-
-    const cleanStaffUser = String(staffUsername || 'gate1').trim().toLowerCase();
-    const cleanStaffName = String(staffFullName || 'Gate Attendant').trim();
-    const cleanStaffPass = String(staffPassword || '');
-    const cleanStaffPin = String(staffPin || '').trim();
-    const cleanStaffDept: StaffDepartment = staffDepartment === 'motorcycle' ? 'motorcycle' : 'car';
+    const cleanCarPass = String(carPanelPassword || '');
+    const cleanMotoPass = String(motorcyclePanelPassword || '');
 
     if (cleanOwnerUser.length < 3 || cleanOwnerPass.length < 6) {
       res.status(400).json({ error: 'Owner username (min 3 chars) and password (min 6 chars) are required.' });
       return;
     }
-    if (cleanStaffPin && !/^\d{4,8}$/.test(cleanStaffPin)) {
-      res.status(400).json({ error: 'Initial staff passcode must be 4 to 8 digits.' });
+    if (cleanCarPass.length < 4) {
+      res.status(400).json({ error: 'Car Parking panel password must be at least 4 characters.' });
       return;
     }
-    if (cleanStaffUser.length < 3 || cleanStaffPass.length < 4) {
-      res.status(400).json({ error: 'Initial staff username (min 3 chars) and password (min 4 chars) are required.' });
-      return;
-    }
-    if (cleanOwnerUser === cleanStaffUser) {
-      res.status(400).json({ error: 'Owner and staff usernames must be different.' });
+    if (cleanMotoPass.length < 4) {
+      res.status(400).json({ error: 'Motorcycle Parking panel password must be at least 4 characters.' });
       return;
     }
 
@@ -454,22 +1033,53 @@ async function startServer() {
         )
         .run(cleanOwnerUser, cleanOwnerName, hashSecret(cleanOwnerPass), now, now, now);
 
-      const staffRes = db
+      const carHash = hashSecret(cleanCarPass);
+      const carStaffRes = db
         .prepare(
           `INSERT INTO users (username, full_name, password_hash, pin_hash, role, department, is_active, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 'staff', ?, 1, ?, ?)`
+           VALUES ('car_panel', 'Car Parking Staff', ?, NULL, 'staff', 'car', 1, ?, ?)`
         )
-        .run(
-          cleanStaffUser,
-          cleanStaffName,
-          hashSecret(cleanStaffPass),
-          cleanStaffPin ? hashSecret(cleanStaffPin) : null,
-          cleanStaffDept,
-          now,
-          now
-        );
+        .run(carHash, now, now);
+      const carStaffId = Number(carStaffRes.lastInsertRowid);
+      upsertStaffPermissions(carStaffId, {
+        ...EMPTY_STAFF_PERMISSIONS,
+        viewDashboard: true,
+        addEntry: true,
+        printReceipts: true,
+      });
+      db.prepare(
+        `INSERT INTO department_panels (department, password_hash, is_enabled, staff_id, updated_at)
+         VALUES ('car', ?, 1, ?, ?)
+         ON CONFLICT(department) DO UPDATE SET
+           password_hash = excluded.password_hash,
+           is_enabled = 1,
+           staff_id = excluded.staff_id,
+           updated_at = excluded.updated_at`
+      ).run(carHash, carStaffId, now);
 
-      upsertStaffPermissions(Number(staffRes.lastInsertRowid), { ...EMPTY_STAFF_PERMISSIONS });
+      const motoHash = hashSecret(cleanMotoPass);
+      const motoStaffRes = db
+        .prepare(
+          `INSERT INTO users (username, full_name, password_hash, pin_hash, role, department, is_active, created_at, updated_at)
+           VALUES ('motorcycle_panel', 'Motorcycle Parking Staff', ?, NULL, 'staff', 'motorcycle', 1, ?, ?)`
+        )
+        .run(motoHash, now, now);
+      const motoStaffId = Number(motoStaffRes.lastInsertRowid);
+      upsertStaffPermissions(motoStaffId, {
+        ...EMPTY_STAFF_PERMISSIONS,
+        viewDashboard: true,
+        addEntry: true,
+        printReceipts: true,
+      });
+      db.prepare(
+        `INSERT INTO department_panels (department, password_hash, is_enabled, staff_id, updated_at)
+         VALUES ('motorcycle', ?, 1, ?, ?)
+         ON CONFLICT(department) DO UPDATE SET
+           password_hash = excluded.password_hash,
+           is_enabled = 1,
+           staff_id = excluded.staff_id,
+           updated_at = excluded.updated_at`
+      ).run(motoHash, motoStaffId, now);
 
       db.prepare(`UPDATE settings SET car_rate = ?, motorcycle_rate = ?, updated_at = ? WHERE id = 1`).run(
         Math.round(parsedCarRate),
@@ -483,7 +1093,7 @@ async function startServer() {
         cleanOwnerUser,
         'owner',
         'INITIAL_SETUP',
-        `Initialized owner and ${cleanStaffDept} staff (${cleanStaffUser})`
+        'Initialized owner and password-only Car & Motorcycle staff panels'
       );
       recordLoginAttempt({
         userId: ownerId,
@@ -542,67 +1152,18 @@ async function startServer() {
     }
 
     const now = new Date().toISOString();
-    const envOwner = getEnvOwnerConfig();
-    if (envOwner && safeEqualText(username, envOwner.username.toLowerCase()) && safeEqualText(password, envOwner.password)) {
-      let row = db.prepare("SELECT id, username, full_name, role, is_active FROM users WHERE username = ? AND role = 'owner'").get(username) as
-        | Record<string, unknown>
-        | undefined;
-      if (!row) {
-        const insertRes = db
-          .prepare(
-            `INSERT INTO users (username, full_name, password_hash, pin_hash, role, department, is_active, created_at, updated_at, last_login_at)
-             VALUES (?, 'Tower Owner', ?, NULL, 'owner', NULL, 1, ?, ?, ?)`
-          )
-          .run(username, hashSecret(password), now, now, now);
-        row = {
-          id: Number(insertRes.lastInsertRowid),
-          username,
-          full_name: 'Tower Owner',
-          role: 'owner',
-          is_active: 1,
-        };
-      } else {
-        db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(now, Number(row.id));
-      }
-
-      const user = {
-        id: Number(row.id),
-        username: String(row.username),
-        fullName: String(row.full_name),
-        role: 'owner' as const,
-        department: null,
-        isActive: true,
-        permissions: { ...FULL_OWNER_PERMISSIONS },
-      };
-
-      recordLoginAttempt({
-        userId: user.id,
-        username: user.username,
-        fullName: user.fullName,
-        role: 'owner',
-        department: null,
-        panelSelected: 'owner',
-        status: 'success',
-        deviceId,
-        ipAddress,
-      });
-
-      const token = signSessionToken({
-        userId: user.id,
-        username: user.username,
-        fullName: user.fullName,
-        role: 'owner',
-        department: null,
-      });
-      res.json({ token, user });
-      return;
-    }
-
     const userRow = db
-      .prepare("SELECT id, username, full_name, password_hash, role, is_active FROM users WHERE username = ? AND role = 'owner'")
+      .prepare(
+        "SELECT id, username, full_name, password_hash, role, is_active, revoked_at FROM users WHERE username = ? AND role = 'owner'"
+      )
       .get(username) as Record<string, unknown> | undefined;
 
-    if (!userRow || Number(userRow.is_active) !== 1 || !verifySecret(password, String(userRow.password_hash))) {
+    if (
+      !userRow ||
+      Number(userRow.is_active) !== 1 ||
+      Boolean(userRow.revoked_at) ||
+      !verifySecret(password, String(userRow.password_hash))
+    ) {
       recordLoginAttempt({
         userId: userRow ? Number(userRow.id) : null,
         username,
@@ -653,12 +1214,10 @@ async function startServer() {
     res.json({ token, user });
   });
 
-  // Panels 1 & 2: Staff Login (Strictly Department-Isolated: Car Management OR Motorcycle Management)
+  // Panels 1 & 2: Password-Only Staff Login (Strictly Department-Isolated: Car Management OR Motorcycle Management)
   app.post('/api/auth/staff/login', (req, res) => {
     const departmentRaw = String(req.body?.department || '').trim().toLowerCase();
-    const username = String(req.body?.username || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
-    const passcode = String(req.body?.passcode || '').trim();
     const deviceId = String(req.body?.deviceId || 'web-terminal').trim().slice(0, 64);
     const ipAddress = getClientIp(req);
 
@@ -667,154 +1226,110 @@ async function startServer() {
       return;
     }
     const requestedDepartment = departmentRaw as StaffDepartment;
-    const deptLabel = requestedDepartment === 'car' ? 'Car Management' : 'Motorcycle Management';
+    const otherDepartment: StaffDepartment = requestedDepartment === 'car' ? 'motorcycle' : 'car';
+    const deptLabel = requestedDepartment === 'car' ? 'Car Parking Panel' : 'Motorcycle Parking Panel';
 
-    if (!password && !passcode) {
-      res.status(400).json({ error: 'Enter your staff password (or numeric gate passcode).' });
+    if (!password) {
+      res.status(400).json({ error: 'Password is required.' });
       return;
     }
 
-    let matchedRow: Record<string, unknown> | undefined;
-
-    if (password) {
-      if (!username) {
-        res.status(400).json({ error: 'Username and password are required.' });
-        return;
-      }
-      const row = db
-        .prepare(
-          "SELECT id, username, full_name, password_hash, pin_hash, role, department, is_active, revoked_at FROM users WHERE username = ? AND role = 'staff'"
-        )
-        .get(username) as Record<string, unknown> | undefined;
-
-      if (!row || !verifySecret(password, String(row.password_hash))) {
-        recordLoginAttempt({
-          userId: row ? Number(row.id) : null,
-          username,
-          fullName: row ? String(row.full_name) : username,
-          role: 'staff',
-          department: row ? String(row.department || '') : null,
-          panelSelected: requestedDepartment,
-          status: 'failed',
-          reason: 'Invalid username or password',
-          deviceId,
-          ipAddress,
-        });
-        res.status(401).json({ error: 'Invalid staff username or password.' });
-        return;
-      }
-      matchedRow = row;
-    } else {
-      // Optional quick numeric passcode sign-in (with optional username filter)
-      const candidates = username
-        ? (db
-            .prepare(
-              "SELECT id, username, full_name, password_hash, pin_hash, role, department, is_active, revoked_at FROM users WHERE username = ? AND role = 'staff'"
-            )
-            .all(username) as Array<Record<string, unknown>>)
-        : (db
-            .prepare(
-              "SELECT id, username, full_name, password_hash, pin_hash, role, department, is_active, revoked_at FROM users WHERE role = 'staff' AND pin_hash IS NOT NULL"
-            )
-            .all() as Array<Record<string, unknown>>);
-
-      matchedRow = candidates.find((row) => verifySecret(passcode, row.pin_hash ? String(row.pin_hash) : null));
-      if (!matchedRow) {
-        recordLoginAttempt({
-          userId: null,
-          username: username || 'pin-login',
-          fullName: username || 'Passcode Login',
-          role: 'staff',
-          department: null,
-          panelSelected: requestedDepartment,
-          status: 'failed',
-          reason: 'Invalid gate passcode',
-          deviceId,
-          ipAddress,
-        });
-        res.status(401).json({ error: 'Invalid staff passcode.' });
-        return;
-      }
-    }
-
-    const staffId = Number(matchedRow.id);
-    const staffUsername = String(matchedRow.username);
-    const staffFullName = String(matchedRow.full_name);
-    const staffDept = String(matchedRow.department || 'car') as StaffDepartment;
-    const assignedDeptLabel = staffDept === 'car' ? 'Car Management' : 'Motorcycle Management';
-
-    if (matchedRow.revoked_at) {
+    const panel = getDepartmentPanelRow(requestedDepartment);
+    if (!panel || Number(panel.is_enabled) !== 1) {
       recordLoginAttempt({
-        userId: staffId,
-        username: staffUsername,
-        fullName: staffFullName,
+        userId: panel?.staff_id ? Number(panel.staff_id) : null,
+        username: `${requestedDepartment}_panel`,
+        fullName: deptLabel,
         role: 'staff',
-        department: staffDept,
-        panelSelected: requestedDepartment,
-        status: 'denied_revoked',
-        reason: 'Permanently revoked staff attempted sign-in',
-        deviceId,
-        ipAddress,
-      });
-      writeAuditLog(
-        staffId,
-        staffUsername,
-        'staff',
-        'REVOKED_LOGIN_ATTEMPT',
-        `Revoked staff ${staffUsername} attempted sign-in on ${deptLabel} panel`
-      );
-      res.status(403).json({ error: 'Access permanently revoked. Contact the Owner / Admin.' });
-      return;
-    }
-
-    if (Number(matchedRow.is_active) !== 1) {
-      recordLoginAttempt({
-        userId: staffId,
-        username: staffUsername,
-        fullName: staffFullName,
-        role: 'staff',
-        department: staffDept,
+        department: requestedDepartment,
         panelSelected: requestedDepartment,
         status: 'denied_inactive',
-        reason: 'Deactivated staff attempted sign-in',
+        reason: `${deptLabel} disabled by Admin`,
         deviceId,
         ipAddress,
       });
-      writeAuditLog(
-        staffId,
-        staffUsername,
-        'staff',
-        'INACTIVE_LOGIN_ATTEMPT',
-        `Deactivated staff ${staffUsername} attempted sign-in on ${deptLabel} panel`
-      );
-      res.status(403).json({ error: 'Your staff account is currently deactivated. Contact the Owner / Admin.' });
+      res.status(403).json({
+        error: `Access to the ${deptLabel} is currently disabled by the Admin.`,
+      });
       return;
     }
 
-    if (staffDept !== requestedDepartment) {
+    const storedHash = panel.password_hash ? String(panel.password_hash) : '';
+    if (!storedHash) {
+      recordLoginAttempt({
+        userId: panel.staff_id ? Number(panel.staff_id) : null,
+        username: `${requestedDepartment}_panel`,
+        fullName: deptLabel,
+        role: 'staff',
+        department: requestedDepartment,
+        panelSelected: requestedDepartment,
+        status: 'failed',
+        reason: `${deptLabel} password has not been set or was reset`,
+        deviceId,
+        ipAddress,
+      });
+      res.status(403).json({
+        error: `${deptLabel} password is not set. Contact the Admin to set a password.`,
+      });
+      return;
+    }
+
+    if (!verifySecret(password, storedHash)) {
+      const otherPanel = getDepartmentPanelRow(otherDepartment);
+      const matchedOtherDept =
+        otherPanel?.password_hash && verifySecret(password, String(otherPanel.password_hash));
+
+      recordLoginAttempt({
+        userId: panel.staff_id ? Number(panel.staff_id) : null,
+        username: `${requestedDepartment}_panel`,
+        fullName: deptLabel,
+        role: 'staff',
+        department: matchedOtherDept ? otherDepartment : requestedDepartment,
+        panelSelected: requestedDepartment,
+        status: matchedOtherDept ? 'denied_department' : 'failed',
+        reason: matchedOtherDept
+          ? `Attempted ${requestedDepartment} panel with ${otherDepartment} panel password`
+          : `Incorrect password entered on ${deptLabel}`,
+        deviceId,
+        ipAddress,
+      });
+      if (matchedOtherDept) {
+        writeAuditLog(
+          null,
+          `${requestedDepartment}_panel`,
+          'staff',
+          'DEPARTMENT_LOGIN_MISMATCH',
+          `Blocked cross-department password attempt on ${deptLabel}`
+        );
+      }
+      res.status(401).json({ error: `Incorrect password for ${deptLabel}. Please try again.` });
+      return;
+    }
+
+    const staffRow = ensureDepartmentPanelStaff(requestedDepartment, storedHash);
+    const staffId = Number(staffRow.id);
+    const staffUsername = String(staffRow.username);
+    const staffFullName = String(staffRow.full_name);
+
+    if (staffRow.revoked_at) {
       recordLoginAttempt({
         userId: staffId,
         username: staffUsername,
         fullName: staffFullName,
         role: 'staff',
-        department: staffDept,
+        department: requestedDepartment,
         panelSelected: requestedDepartment,
-        status: 'denied_department',
-        reason: `Assigned to ${assignedDeptLabel}; attempted ${deptLabel} panel`,
+        status: 'denied_revoked',
+        reason: 'Linked operator access revoked',
         deviceId,
         ipAddress,
       });
-      writeAuditLog(
-        staffId,
-        staffUsername,
-        'staff',
-        'DEPARTMENT_LOGIN_MISMATCH',
-        `Denied ${staffUsername} (${assignedDeptLabel}) from logging into ${deptLabel} panel`
-      );
-      res.status(403).json({
-        error: `Access denied: Your account belongs to ${assignedDeptLabel}. Please use the ${assignedDeptLabel} login panel.`,
-      });
+      res.status(403).json({ error: 'Access permanently revoked. Contact the Admin.' });
       return;
+    }
+
+    if (Number(staffRow.is_active) !== 1) {
+      db.prepare('UPDATE users SET is_active = 1 WHERE id = ?').run(staffId);
     }
 
     const permissions = getStaffPermissions(staffId);
@@ -835,9 +1350,10 @@ async function startServer() {
       username: staffUsername,
       fullName: staffFullName,
       role: 'staff',
-      department: staffDept,
+      department: requestedDepartment,
       panelSelected: requestedDepartment,
       status: 'success',
+      reason: `Password-only login to ${deptLabel}`,
       deviceId,
       ipAddress,
     });
@@ -847,7 +1363,7 @@ async function startServer() {
       username: staffUsername,
       fullName: staffFullName,
       role: 'staff',
-      department: staffDept,
+      department: requestedDepartment,
     });
 
     res.json({
@@ -858,7 +1374,7 @@ async function startServer() {
         username: staffUsername,
         fullName: staffFullName,
         role: 'staff',
-        department: staffDept,
+        department: requestedDepartment,
         isActive: true,
         permissions,
       },
@@ -890,10 +1406,15 @@ async function startServer() {
       return;
     }
 
+    const staffDept = String(devRow.department || 'car') as StaffDepartment;
+    if (!isDepartmentPanelEnabled(staffDept)) {
+      res.status(401).json({ error: 'Department panel is currently disabled by the Admin.' });
+      return;
+    }
+
     const staffId = Number(devRow.id);
     const staffUsername = String(devRow.username);
     const staffFullName = String(devRow.full_name);
-    const staffDept = String(devRow.department || 'car') as StaffDepartment;
     const permissions = getStaffPermissions(staffId);
 
     db.prepare('UPDATE staff_devices SET last_seen_at = ? WHERE device_id = ? AND staff_id = ?').run(
@@ -931,6 +1452,8 @@ async function startServer() {
 
   // Live Cross-Device Event Stream (SSE)
   app.get('/api/events', requireAuth, (req: AuthedRequest, res) => {
+    req.socket?.setNoDelay?.(true);
+    res.socket?.setNoDelay?.(true);
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
@@ -959,7 +1482,7 @@ async function startServer() {
         clearInterval(heartbeat);
         sseClients.delete(client);
       }
-    }, 25000);
+    }, 15000);
 
     req.on('close', () => {
       clearInterval(heartbeat);
@@ -970,16 +1493,17 @@ async function startServer() {
   // Operational Settings (Safe read for Staff & Owner)
   app.get('/api/settings', (_req, res) => {
     const row = db.prepare('SELECT * FROM settings WHERE id = 1').get() as Record<string, unknown>;
-    res.json({ settings: mapSettingsRow(row) });
+    res.json({ settings: mapSettingsRow(row), dataResetAt: getDataResetAt() });
   });
 
   // Department-Scoped Staff Dashboard Summary (Permission: viewDashboard; Revenue gated by viewFinancialReports)
   app.get('/api/staff/summary', requireAuth, requirePermission('viewDashboard'), (req: AuthedRequest, res) => {
+    ensurePktMidnightRollover('request_guard');
     const user = req.user!;
     const todayPkt = getPktDateStr();
-    const isStaff = user.role === 'staff';
-    const deptFilterSql = isStaff ? 'AND vehicle_type = ?' : '';
-    const deptParams = isStaff && user.department ? [todayPkt, user.department] : [todayPkt];
+    const isScopedDept = user.role === 'staff' && Boolean(user.department) && user.department !== 'both';
+    const deptFilterSql = isScopedDept ? 'AND vehicle_type = ?' : '';
+    const deptParams = isScopedDept && user.department ? [todayPkt, user.department] : [todayPkt];
 
     const counts = db
       .prepare(
@@ -994,9 +1518,27 @@ async function startServer() {
       )
       .get(...deptParams) as Record<string, unknown>;
 
-    const counterRow = db
-      .prepare('SELECT last_assigned_number FROM daily_token_counters WHERE token_date = ?')
-      .get(todayPkt) as Record<string, unknown> | undefined;
+    const settingsRow = db.prepare('SELECT token_reset_daily FROM settings WHERE id = 1').get() as
+      | { token_reset_daily?: number }
+      | undefined;
+    const tokenResetDaily = settingsRow?.token_reset_daily === undefined ? true : Boolean(Number(settingsRow.token_reset_daily));
+    const counterScope = tokenResetDaily ? todayPkt : 'ALL';
+
+    const carCounterRow = db
+      .prepare("SELECT last_assigned_number FROM daily_token_counters WHERE token_date = ? AND vehicle_type = 'car'")
+      .get(counterScope) as Record<string, unknown> | undefined;
+    const motoCounterRow = db
+      .prepare("SELECT last_assigned_number FROM daily_token_counters WHERE token_date = ? AND vehicle_type = 'motorcycle'")
+      .get(counterScope) as Record<string, unknown> | undefined;
+
+    const carLastAssignedToken = carCounterRow ? Number(carCounterRow.last_assigned_number) : 0;
+    const motorcycleLastAssignedToken = motoCounterRow ? Number(motoCounterRow.last_assigned_number) : 0;
+    const lastAssignedToken =
+      user.department === 'motorcycle'
+        ? motorcycleLastAssignedToken
+        : user.department === 'car'
+        ? carLastAssignedToken
+        : Math.max(carLastAssignedToken, motorcycleLastAssignedToken);
 
     const recentRows = db
       .prepare(
@@ -1018,12 +1560,14 @@ async function startServer() {
       totalVehicles: Number(counts.total_vehicles),
       carRevenue: financialAllowed ? Number(counts.car_revenue) : 0,
       motorcycleRevenue: financialAllowed ? Number(counts.motorcycle_revenue) : 0,
-      lastAssignedToken: counterRow ? Number(counterRow.last_assigned_number) : 0,
+      lastAssignedToken,
+      carLastAssignedToken,
+      motorcycleLastAssignedToken,
       recentEntries: recentRows.map(mapEntryRow),
     });
   });
 
-  // Create Entry (STRICTLY ENTRY-ONLY, Department-Isolated, Atomic Daily Token Transaction)
+  // Create Entry (Independent Car vs Motorcycle Token Counters, Department-Isolated)
   app.post('/api/entries', requireAuth, requirePermission('addEntry'), (req: AuthedRequest, res) => {
     const user = req.user!;
     const rawPlate = String(req.body?.vehicleRegistration || '');
@@ -1045,7 +1589,7 @@ async function startServer() {
       return;
     }
 
-    if (user.role === 'staff' && user.department !== vehicleType) {
+    if (user.role === 'staff' && user.department !== 'both' && user.department !== vehicleType) {
       writeAuditLog(
         user.id,
         user.username,
@@ -1059,104 +1603,154 @@ async function startServer() {
       return;
     }
 
+    ensurePktMidnightRollover('request_guard');
+
     try {
-      db.exec('BEGIN IMMEDIATE');
+      const txResult = withImmediateTx(() => {
+        // 1. Idempotency check by clientEntryId
+        const existingByClient = db
+          .prepare('SELECT * FROM parking_entries WHERE client_entry_id = ?')
+          .get(clientEntryId) as Record<string, unknown> | undefined;
+        if (existingByClient) {
+          return { entry: mapEntryRow(existingByClient), duplicatePrevented: true };
+        }
 
-      // 1. Idempotency check by clientEntryId
-      const existingByClient = db
-        .prepare('SELECT * FROM parking_entries WHERE client_entry_id = ?')
-        .get(clientEntryId) as Record<string, unknown> | undefined;
-      if (existingByClient) {
-        db.exec('COMMIT');
-        res.status(200).json({ entry: mapEntryRow(existingByClient), duplicatePrevented: true });
-        return;
-      }
+        const now = new Date();
+        const nowIso = now.toISOString();
+        const pktDate = getPktDateStr(now);
+        const compactDate = getPktCompactDate(now);
 
-      // 2. Rapid double-ENTER protection (within 3 seconds for identical plate & vehicleType)
-      const recentCutoff = new Date(Date.now() - 3000).toISOString();
-      const recentDuplicate = db
-        .prepare(
-          `SELECT * FROM parking_entries
-           WHERE vehicle_registration = ? AND vehicle_type = ? AND COALESCE(is_deleted, 0) = 0 AND created_at >= ?
-           ORDER BY id DESC LIMIT 1`
-        )
-        .get(vehicleRegistration, vehicleType, recentCutoff) as Record<string, unknown> | undefined;
-      if (recentDuplicate) {
-        db.exec('COMMIT');
-        res.status(200).json({ entry: mapEntryRow(recentDuplicate), duplicatePrevented: true });
-        return;
-      }
+        // 2. Rapid double-ENTER protection (within 3 seconds for identical plate & vehicleType on same PKT day)
+        const recentCutoff = new Date(now.getTime() - 3000).toISOString();
+        const recentDuplicate = db
+          .prepare(
+            `SELECT * FROM parking_entries
+             WHERE vehicle_registration = ? AND vehicle_type = ? AND entry_pkt_date = ? AND COALESCE(is_deleted, 0) = 0 AND created_at >= ?
+             ORDER BY id DESC LIMIT 1`
+          )
+          .get(vehicleRegistration, vehicleType, pktDate, recentCutoff) as Record<string, unknown> | undefined;
+        if (recentDuplicate) {
+          return { entry: mapEntryRow(recentDuplicate), duplicatePrevented: true };
+        }
 
-      // 3. Snapshot current parking rate at entry time
-      const settingsRow = db.prepare('SELECT car_rate, motorcycle_rate FROM settings WHERE id = 1').get() as Record<
-        string,
-        unknown
-      >;
-      const parkingAmount =
-        vehicleType === 'car' ? Number(settingsRow.car_rate) : Number(settingsRow.motorcycle_rate);
+        // 3. Snapshot current parking rate and token configuration at entry time
+        const settingsRow = db
+          .prepare(
+            `SELECT car_rate, motorcycle_rate, car_token_start, motorcycle_token_start,
+                    car_token_prefix, motorcycle_token_prefix, token_reset_daily
+             FROM settings WHERE id = 1`
+          )
+          .get() as Record<string, unknown>;
 
-      const now = new Date();
-      const nowIso = now.toISOString();
-      const pktDate = getPktDateStr(now);
-      const compactDate = getPktCompactDate(now);
-
-      // 4. Atomic daily token increment (auto-resets to 1 when pktDate changes at midnight PKT)
-      db.prepare(
-        `INSERT OR IGNORE INTO daily_token_counters (token_date, last_assigned_number, updated_at)
-         VALUES (?, 0, ?)`
-      ).run(pktDate, nowIso);
-
-      db.prepare(
-        `UPDATE daily_token_counters
-         SET last_assigned_number = last_assigned_number + 1, updated_at = ?
-         WHERE token_date = ?`
-      ).run(nowIso, pktDate);
-
-      const counterRow = db
-        .prepare('SELECT last_assigned_number FROM daily_token_counters WHERE token_date = ?')
-        .get(pktDate) as { last_assigned_number: number };
-      const dailyTokenNumber = Number(counterRow.last_assigned_number);
-
-      const ticketNumber = `SYT-${compactDate}-${String(dailyTokenNumber).padStart(4, '0')}`;
-
-      const insertRes = db
-        .prepare(
-          `INSERT INTO parking_entries (
-             client_entry_id, ticket_number, daily_token_number, offline_token_ref,
-             token_date, vehicle_registration, vehicle_type, parking_amount,
-             entry_datetime, entry_pkt_date, staff_id, staff_name, sync_status, device_id, created_at
-           ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?, ?)`
-        )
-        .run(
-          clientEntryId,
-          ticketNumber,
-          dailyTokenNumber,
-          pktDate,
-          vehicleRegistration,
-          vehicleType,
-          parkingAmount,
-          nowIso,
-          pktDate,
-          user.id,
-          user.fullName,
-          deviceId,
-          nowIso
+        const parkingAmount =
+          vehicleType === 'car' ? Number(settingsRow.car_rate) : Number(settingsRow.motorcycle_rate);
+        const tokenResetDaily =
+          settingsRow.token_reset_daily === undefined ? true : Boolean(Number(settingsRow.token_reset_daily));
+        const startNum = Math.max(
+          1,
+          Math.round(
+            vehicleType === 'car'
+              ? Number(settingsRow.car_token_start || 1)
+              : Number(settingsRow.motorcycle_token_start || 1)
+          )
         );
+        const rawPrefix =
+          vehicleType === 'car'
+            ? String(settingsRow.car_token_prefix || 'C')
+            : String(settingsRow.motorcycle_token_prefix || 'M');
+        const prefix =
+          rawPrefix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4) ||
+          (vehicleType === 'car' ? 'C' : 'M');
 
-      const createdRow = db
-        .prepare('SELECT * FROM parking_entries WHERE id = ?')
-        .get(Number(insertRes.lastInsertRowid)) as Record<string, unknown>;
+        const counterScope = tokenResetDaily ? pktDate : 'ALL';
 
-      db.exec('COMMIT');
-      const mappedEntry = mapEntryRow(createdRow);
-      broadcastRealtimeEvent('entry_created', { entry: mappedEntry });
-      res.status(201).json({ entry: mappedEntry, duplicatePrevented: false });
-    } catch (err) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // ignore rollback error
+        // 4. Atomic independent Car / Motorcycle sequential token increment grounded against existing entries
+        const maxEntryRow = (
+          tokenResetDaily
+            ? db
+                .prepare(
+                  'SELECT COALESCE(MAX(daily_token_number), 0) as max_tok FROM parking_entries WHERE token_date = ? AND vehicle_type = ?'
+                )
+                .get(pktDate, vehicleType)
+            : db
+                .prepare(
+                  'SELECT COALESCE(MAX(daily_token_number), 0) as max_tok FROM parking_entries WHERE vehicle_type = ?'
+                )
+                .get(vehicleType)
+        ) as { max_tok?: number } | undefined;
+        const maxExistingToken = Number(maxEntryRow?.max_tok || 0);
+
+        db.prepare(
+          `INSERT OR IGNORE INTO daily_token_counters (token_date, vehicle_type, last_assigned_number, updated_at)
+           VALUES (?, ?, 0, ?)`
+        ).run(counterScope, vehicleType, nowIso);
+
+        const counterBefore = db
+          .prepare('SELECT last_assigned_number FROM daily_token_counters WHERE token_date = ? AND vehicle_type = ?')
+          .get(counterScope, vehicleType) as { last_assigned_number: number } | undefined;
+
+        const lastAssigned = Math.max(Number(counterBefore?.last_assigned_number || 0), maxExistingToken);
+        let dailyTokenNumber =
+          lastAssigned === 0 ? startNum : Math.max(lastAssigned + 1, startNum);
+
+        // Guard against collision with an existing entry on the same date & vehicle type
+        while (
+          db
+            .prepare('SELECT id FROM parking_entries WHERE token_date = ? AND vehicle_type = ? AND daily_token_number = ?')
+            .get(pktDate, vehicleType, dailyTokenNumber)
+        ) {
+          dailyTokenNumber++;
+        }
+
+        db.prepare(
+          `UPDATE daily_token_counters
+           SET last_assigned_number = ?, updated_at = ?
+           WHERE token_date = ? AND vehicle_type = ?`
+        ).run(dailyTokenNumber, nowIso, counterScope, vehicleType);
+
+        const ticketNumber = `SYT-${prefix}-${compactDate}-${String(dailyTokenNumber).padStart(4, '0')}`;
+
+        const insertRes = db
+          .prepare(
+            `INSERT INTO parking_entries (
+               client_entry_id, ticket_number, daily_token_number, offline_token_ref,
+               token_date, vehicle_registration, vehicle_type, parking_amount,
+               entry_datetime, entry_pkt_date, staff_id, staff_name, sync_status, device_id, created_at
+             ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?, ?)`
+          )
+          .run(
+            clientEntryId,
+            ticketNumber,
+            dailyTokenNumber,
+            pktDate,
+            vehicleRegistration,
+            vehicleType,
+            parkingAmount,
+            nowIso,
+            pktDate,
+            user.id,
+            user.fullName,
+            deviceId,
+            nowIso
+          );
+
+        const createdRow = db
+          .prepare('SELECT * FROM parking_entries WHERE id = ?')
+          .get(Number(insertRes.lastInsertRowid)) as Record<string, unknown>;
+
+        enqueueDriveSync(clientEntryId, pktDate, 'upsert');
+
+        return { entry: mapEntryRow(createdRow), duplicatePrevented: false };
+      });
+
+      if (txResult.duplicatePrevented) {
+        res.status(200).json(txResult);
+        return;
       }
+
+      broadcastRealtimeEvent('entry_created', { entry: txResult.entry });
+      res.status(201).json(txResult);
+    } catch (err) {
       console.error('Create entry error:', err);
       res.status(500).json({ error: 'Failed to save parking entry.' });
     }
@@ -1185,14 +1779,17 @@ async function startServer() {
         .get(payload.userId) as Record<string, unknown> | undefined;
       if (userRow && !userRow.revoked_at && Number(userRow.is_active) === 1) {
         const role = String(userRow.role) as 'owner' | 'staff';
-        authorizedUser = {
-          id: Number(userRow.id),
-          username: String(userRow.username),
-          fullName: String(userRow.full_name),
-          role,
-          department: role === 'staff' ? ((String(userRow.department || 'car') as StaffDepartment)) : null,
-          permissions: role === 'owner' ? { ...FULL_OWNER_PERMISSIONS } : getStaffPermissions(Number(userRow.id)),
-        };
+        const dept = role === 'staff' ? ((String(userRow.department || 'car') as StaffDepartment)) : null;
+        if (role !== 'staff' || !dept || isDepartmentPanelEnabled(dept)) {
+          authorizedUser = {
+            id: Number(userRow.id),
+            username: String(userRow.username),
+            fullName: String(userRow.full_name),
+            role,
+            department: dept,
+            permissions: role === 'owner' ? { ...FULL_OWNER_PERMISSIONS } : getStaffPermissions(Number(userRow.id)),
+          };
+        }
       }
     } else if (deviceSyncToken && headerDeviceId) {
       const tokenHash = hashToken(deviceSyncToken);
@@ -1206,19 +1803,22 @@ async function startServer() {
         .get(headerDeviceId, tokenHash) as Record<string, unknown> | undefined;
       if (devRow && !devRow.revoked_at && Number(devRow.is_active) === 1) {
         const role = String(devRow.role) as 'owner' | 'staff';
-        authorizedUser = {
-          id: Number(devRow.id),
-          username: String(devRow.username),
-          fullName: String(devRow.full_name),
-          role,
-          department: role === 'staff' ? ((String(devRow.department || 'car') as StaffDepartment)) : null,
-          permissions: role === 'owner' ? { ...FULL_OWNER_PERMISSIONS } : getStaffPermissions(Number(devRow.id)),
-        };
-        db.prepare('UPDATE staff_devices SET last_seen_at = ? WHERE device_id = ? AND staff_id = ?').run(
-          new Date().toISOString(),
-          headerDeviceId,
-          authorizedUser.id
-        );
+        const dept = role === 'staff' ? ((String(devRow.department || 'car') as StaffDepartment)) : null;
+        if (role !== 'staff' || !dept || isDepartmentPanelEnabled(dept)) {
+          authorizedUser = {
+            id: Number(devRow.id),
+            username: String(devRow.username),
+            fullName: String(devRow.full_name),
+            role,
+            department: dept,
+            permissions: role === 'owner' ? { ...FULL_OWNER_PERMISSIONS } : getStaffPermissions(Number(devRow.id)),
+          };
+          db.prepare('UPDATE staff_devices SET last_seen_at = ? WHERE device_id = ? AND staff_id = ?').run(
+            new Date().toISOString(),
+            headerDeviceId,
+            authorizedUser.id
+          );
+        }
       }
     }
 
@@ -1245,136 +1845,259 @@ async function startServer() {
       return;
     }
 
-    const syncedResults: Array<{ clientEntryId: string; status: 'synced' | 'reconciled' | 'already_synced'; entry: unknown }> = [];
-
     try {
-      db.exec('BEGIN IMMEDIATE');
-      const nowIso = new Date().toISOString();
+      const syncedResults = withImmediateTx(() => {
+        const results: Array<{
+          clientEntryId: string;
+          status: 'synced' | 'reconciled' | 'already_synced' | 'discarded_pre_reset';
+          entry: unknown;
+        }> = [];
+        const nowIso = new Date().toISOString();
+        const dataResetAt = getDataResetAt();
 
-      for (const item of rawEntries) {
-        const clientEntryId = String(item?.clientEntryId || '').trim();
-        const vehicleRegistration = normalizePlate(String(item?.vehicleRegistration || ''));
-        const vehicleType = String(item?.vehicleType || '');
-        const parkingAmount = Math.round(Number(item?.parkingAmount || 0));
-        const entryDatetime = String(item?.entryDatetime || nowIso);
-        const entryPktDate = String(item?.entryPktDate || getPktDateStr(new Date(entryDatetime)));
-        const offlineTokenNumber = Math.max(1, Math.round(Number(item?.dailyTokenNumber || item?.offlineTokenNumber || 1)));
-        const deviceId = String(item?.deviceId || headerDeviceId || 'offline-device').slice(0, 64);
+        for (const item of rawEntries) {
+          const clientEntryId = String(item?.clientEntryId || '').trim();
+          const vehicleRegistration = normalizePlate(String(item?.vehicleRegistration || ''));
+          const vehicleType = String(item?.vehicleType || '');
+          const parkingAmount = Math.round(Number(item?.parkingAmount || 0));
+          const entryDatetime = String(item?.entryDatetime || nowIso);
+          const entryPktDate = String(item?.entryPktDate || getPktDateStr(new Date(entryDatetime)));
+          const offlineTokenNumber = Math.max(1, Math.round(Number(item?.dailyTokenNumber || item?.offlineTokenNumber || 1)));
+          const deviceId = String(item?.deviceId || headerDeviceId || 'offline-device').slice(0, 64);
 
-        if (!clientEntryId || !vehicleRegistration || (vehicleType !== 'car' && vehicleType !== 'motorcycle')) {
-          continue;
-        }
-        if (authorizedUser.role === 'staff' && authorizedUser.department !== vehicleType) {
-          writeAuditLog(
-            authorizedUser.id,
-            authorizedUser.username,
-            'staff',
-            'DEPARTMENT_MISMATCH_SYNC',
-            `Skipped offline ${vehicleType} entry (${vehicleRegistration}) for ${authorizedUser.department} staff`
+          if (!clientEntryId || !vehicleRegistration || (vehicleType !== 'car' && vehicleType !== 'motorcycle')) {
+            continue;
+          }
+          if (dataResetAt && entryDatetime < dataResetAt) {
+            results.push({
+              clientEntryId,
+              status: 'discarded_pre_reset',
+              entry: item,
+            });
+            continue;
+          }
+          if (authorizedUser.role === 'staff' && authorizedUser.department !== 'both' && authorizedUser.department !== vehicleType) {
+            writeAuditLog(
+              authorizedUser.id,
+              authorizedUser.username,
+              'staff',
+              'DEPARTMENT_MISMATCH_SYNC',
+              `Skipped offline ${vehicleType} entry (${vehicleRegistration}) for ${authorizedUser.department} staff`
+            );
+            continue;
+          }
+
+          const existing = db
+            .prepare('SELECT * FROM parking_entries WHERE client_entry_id = ?')
+            .get(clientEntryId) as Record<string, unknown> | undefined;
+          if (existing) {
+            const hasCloudMeta = typeof item?.editCount === 'number' || typeof item?.isDeleted === 'boolean';
+            if (hasCloudMeta) {
+              const existingEditCount = Number(existing.edit_count || 0);
+              const existingDeleted = Boolean(Number(existing.is_deleted || 0));
+              const existingUpdatedAt = existing.updated_at ? String(existing.updated_at) : String(existing.created_at || '');
+              const incomingEditCount = typeof item?.editCount === 'number' ? Math.max(0, Math.round(item.editCount)) : existingEditCount;
+              const incomingDeleted = typeof item?.isDeleted === 'boolean' ? Boolean(item.isDeleted) : existingDeleted;
+              const incomingUpdatedAt = item?.updatedAt ? String(item.updatedAt) : '';
+
+              const isNewerEdit = incomingEditCount > existingEditCount;
+              const isNewerToggle =
+                incomingDeleted !== existingDeleted &&
+                incomingEditCount >= existingEditCount &&
+                Boolean(incomingUpdatedAt) &&
+                (!existing.updated_at || incomingUpdatedAt > existingUpdatedAt);
+
+              if (isNewerEdit || isNewerToggle) {
+                const effectiveUpdatedAt = incomingUpdatedAt || nowIso;
+                db.prepare(
+                  `UPDATE parking_entries
+                   SET vehicle_registration = ?,
+                       vehicle_type = ?,
+                       parking_amount = ?,
+                       is_deleted = ?,
+                       edit_count = ?,
+                       has_undoable_edit = ?,
+                       last_edited_by_name = ?,
+                       updated_at = ?
+                   WHERE id = ?`
+                ).run(
+                  vehicleRegistration,
+                  vehicleType,
+                  parkingAmount,
+                  incomingDeleted ? 1 : 0,
+                  Math.max(existingEditCount, incomingEditCount),
+                  typeof item?.hasUndoableEdit === 'boolean' ? (item.hasUndoableEdit ? 1 : 0) : Number(existing.has_undoable_edit || 0),
+                  item?.lastEditedByName !== undefined
+                    ? item.lastEditedByName
+                      ? String(item.lastEditedByName).slice(0, 64)
+                      : null
+                    : existing.last_edited_by_name
+                    ? String(existing.last_edited_by_name)
+                    : null,
+                  effectiveUpdatedAt,
+                  Number(existing.id)
+                );
+                const updatedRow = db
+                  .prepare('SELECT * FROM parking_entries WHERE id = ?')
+                  .get(Number(existing.id)) as Record<string, unknown>;
+                const mappedUpdated = mapEntryRow(updatedRow);
+                enqueueDriveSync(clientEntryId, mappedUpdated.entryPktDate, mappedUpdated.isDeleted ? 'delete' : 'upsert');
+                results.push({
+                  clientEntryId,
+                  status: 'reconciled',
+                  entry: mappedUpdated,
+                });
+                continue;
+              }
+            }
+
+            results.push({
+              clientEntryId,
+              status: 'already_synced',
+              entry: mapEntryRow(existing),
+            });
+            continue;
+          }
+
+          const entryStaffId = authorizedUser.id;
+          const entryStaffName = authorizedUser.fullName;
+
+          const syncSettings = db
+            .prepare(
+              'SELECT car_token_start, motorcycle_token_start, car_token_prefix, motorcycle_token_prefix, token_reset_daily FROM settings WHERE id = 1'
+            )
+            .get() as Record<string, unknown>;
+          const tokenResetDaily =
+            syncSettings?.token_reset_daily === undefined ? true : Boolean(Number(syncSettings.token_reset_daily));
+          const counterScope = tokenResetDaily ? entryPktDate : 'ALL';
+          const startNum = Math.max(
+            1,
+            Math.round(
+              vehicleType === 'car'
+                ? Number(syncSettings?.car_token_start || 1)
+                : Number(syncSettings?.motorcycle_token_start || 1)
+            )
           );
-          continue;
-        }
+          const rawPrefix =
+            vehicleType === 'car'
+              ? String(syncSettings?.car_token_prefix || 'C')
+              : String(syncSettings?.motorcycle_token_prefix || 'M');
+          const prefix =
+            rawPrefix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4) ||
+            (vehicleType === 'car' ? 'C' : 'M');
 
-        const existing = db
-          .prepare('SELECT * FROM parking_entries WHERE client_entry_id = ?')
-          .get(clientEntryId) as Record<string, unknown> | undefined;
-        if (existing) {
-          syncedResults.push({
+          db.prepare(
+            `INSERT OR IGNORE INTO daily_token_counters (token_date, vehicle_type, last_assigned_number, updated_at)
+             VALUES (?, ?, 0, ?)`
+          ).run(counterScope, vehicleType, nowIso);
+
+          const tokenCollision = db
+            .prepare('SELECT id FROM parking_entries WHERE token_date = ? AND vehicle_type = ? AND daily_token_number = ?')
+            .get(entryPktDate, vehicleType, offlineTokenNumber);
+
+          let finalTokenNumber = offlineTokenNumber;
+          let offlineTokenRef: number | null = null;
+          let syncStatus: 'synced' | 'reconciled' = 'synced';
+
+          if (tokenCollision) {
+            const maxEntryRow = (
+              tokenResetDaily
+                ? db
+                    .prepare(
+                      'SELECT COALESCE(MAX(daily_token_number), 0) as max_tok FROM parking_entries WHERE token_date = ? AND vehicle_type = ?'
+                    )
+                    .get(entryPktDate, vehicleType)
+                : db
+                    .prepare(
+                      'SELECT COALESCE(MAX(daily_token_number), 0) as max_tok FROM parking_entries WHERE vehicle_type = ?'
+                    )
+                    .get(vehicleType)
+            ) as { max_tok?: number } | undefined;
+            const counterRow = db
+              .prepare('SELECT last_assigned_number FROM daily_token_counters WHERE token_date = ? AND vehicle_type = ?')
+              .get(counterScope, vehicleType) as { last_assigned_number: number } | undefined;
+            const lastAssigned = Math.max(Number(counterRow?.last_assigned_number || 0), Number(maxEntryRow?.max_tok || 0));
+            finalTokenNumber = Math.max(lastAssigned + 1, startNum);
+            while (
+              db
+                .prepare('SELECT id FROM parking_entries WHERE token_date = ? AND vehicle_type = ? AND daily_token_number = ?')
+                .get(entryPktDate, vehicleType, finalTokenNumber)
+            ) {
+              finalTokenNumber++;
+            }
+            db.prepare(
+              `UPDATE daily_token_counters
+               SET last_assigned_number = ?, updated_at = ?
+               WHERE token_date = ? AND vehicle_type = ?`
+            ).run(finalTokenNumber, nowIso, counterScope, vehicleType);
+            offlineTokenRef = offlineTokenNumber;
+            syncStatus = 'reconciled';
+          } else {
+            db.prepare(
+              `UPDATE daily_token_counters
+               SET last_assigned_number = MAX(last_assigned_number, ?), updated_at = ?
+               WHERE token_date = ? AND vehicle_type = ?`
+            ).run(finalTokenNumber, nowIso, counterScope, vehicleType);
+          }
+
+          const compactDate = entryPktDate.replace(/-/g, '');
+          const ticketNumber = `SYT-${prefix}-${compactDate}-${String(finalTokenNumber).padStart(4, '0')}`;
+
+          const insertRes = db
+            .prepare(
+              `INSERT INTO parking_entries (
+                 client_entry_id, ticket_number, daily_token_number, offline_token_ref,
+                 token_date, vehicle_registration, vehicle_type, parking_amount,
+                 entry_datetime, entry_pkt_date, staff_id, staff_name, sync_status, device_id, created_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .run(
+              clientEntryId,
+              ticketNumber,
+              finalTokenNumber,
+              offlineTokenRef,
+              entryPktDate,
+              vehicleRegistration,
+              vehicleType,
+              parkingAmount,
+              entryDatetime,
+              entryPktDate,
+              entryStaffId,
+              entryStaffName,
+              syncStatus,
+              deviceId,
+              nowIso
+            );
+
+          const insertedRow = db
+            .prepare('SELECT * FROM parking_entries WHERE id = ?')
+            .get(Number(insertRes.lastInsertRowid)) as Record<string, unknown>;
+
+          enqueueDriveSync(clientEntryId, entryPktDate, 'upsert');
+
+          results.push({
             clientEntryId,
-            status: 'already_synced',
-            entry: mapEntryRow(existing),
+            status: syncStatus,
+            entry: mapEntryRow(insertedRow),
           });
-          continue;
         }
+        return results;
+      });
 
-        const entryStaffId = authorizedUser.id;
-        const entryStaffName = authorizedUser.fullName;
-
-        db.prepare(
-          `INSERT OR IGNORE INTO daily_token_counters (token_date, last_assigned_number, updated_at)
-           VALUES (?, 0, ?)`
-        ).run(entryPktDate, nowIso);
-
-        const tokenCollision = db
-          .prepare('SELECT id FROM parking_entries WHERE token_date = ? AND daily_token_number = ?')
-          .get(entryPktDate, offlineTokenNumber);
-
-        let finalTokenNumber = offlineTokenNumber;
-        let offlineTokenRef: number | null = null;
-        let syncStatus: 'synced' | 'reconciled' = 'synced';
-
-        if (tokenCollision) {
-          db.prepare(
-            `UPDATE daily_token_counters
-             SET last_assigned_number = last_assigned_number + 1, updated_at = ?
-             WHERE token_date = ?`
-          ).run(nowIso, entryPktDate);
-          const counterRow = db
-            .prepare('SELECT last_assigned_number FROM daily_token_counters WHERE token_date = ?')
-            .get(entryPktDate) as { last_assigned_number: number };
-          finalTokenNumber = Number(counterRow.last_assigned_number);
-          offlineTokenRef = offlineTokenNumber;
-          syncStatus = 'reconciled';
-        } else {
-          db.prepare(
-            `UPDATE daily_token_counters
-             SET last_assigned_number = MAX(last_assigned_number, ?), updated_at = ?
-             WHERE token_date = ?`
-          ).run(finalTokenNumber, nowIso, entryPktDate);
+      const changed = syncedResults.filter((r) => r.status !== 'already_synced' && r.status !== 'discarded_pre_reset');
+      if (changed.length > 0) {
+        for (const item of changed) {
+          const entryObj = item.entry as Record<string, unknown> | undefined;
+          if (item.status === 'reconciled' && entryObj && Boolean(entryObj.isDeleted)) {
+            broadcastRealtimeEvent('entry_deleted', { entryId: Number(entryObj.id || 0), entry: entryObj });
+          } else if (item.status === 'reconciled' && entryObj) {
+            broadcastRealtimeEvent('entry_updated', { entry: entryObj });
+          }
         }
-
-        const compactDate = entryPktDate.replace(/-/g, '');
-        const ticketNumber = `SYT-${compactDate}-${String(finalTokenNumber).padStart(4, '0')}`;
-
-        const insertRes = db
-          .prepare(
-            `INSERT INTO parking_entries (
-               client_entry_id, ticket_number, daily_token_number, offline_token_ref,
-               token_date, vehicle_registration, vehicle_type, parking_amount,
-               entry_datetime, entry_pkt_date, staff_id, staff_name, sync_status, device_id, created_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          )
-          .run(
-            clientEntryId,
-            ticketNumber,
-            finalTokenNumber,
-            offlineTokenRef,
-            entryPktDate,
-            vehicleRegistration,
-            vehicleType,
-            parkingAmount,
-            entryDatetime,
-            entryPktDate,
-            entryStaffId,
-            entryStaffName,
-            syncStatus,
-            deviceId,
-            nowIso
-          );
-
-        const insertedRow = db
-          .prepare('SELECT * FROM parking_entries WHERE id = ?')
-          .get(Number(insertRes.lastInsertRowid)) as Record<string, unknown>;
-
-        syncedResults.push({
-          clientEntryId,
-          status: syncStatus,
-          entry: mapEntryRow(insertedRow),
-        });
-      }
-
-      db.exec('COMMIT');
-      const changedCount = syncedResults.filter((r) => r.status !== 'already_synced').length;
-      if (changedCount > 0) {
-        broadcastRealtimeEvent('entries_synced', { count: changedCount });
+        broadcastRealtimeEvent('entries_synced', { count: changed.length });
       }
       res.json({ results: syncedResults });
     } catch (err) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // ignore rollback error
-      }
       console.error('Offline sync error:', err);
       res.status(500).json({ error: 'Failed to synchronize offline entries.' });
     }
@@ -1397,8 +2120,8 @@ async function startServer() {
       return;
     }
 
-    const currentDept = String(existing.vehicle_type) as StaffDepartment;
-    if (!isOwnerRoute && user.role === 'staff' && user.department !== currentDept) {
+    const currentDept = String(existing.vehicle_type) as 'car' | 'motorcycle';
+    if (!isOwnerRoute && user.role === 'staff' && user.department !== 'both' && user.department !== currentDept) {
       writeAuditLog(
         user.id,
         user.username,
@@ -1442,68 +2165,139 @@ async function startServer() {
 
     const now = new Date().toISOString();
     try {
-      db.exec('BEGIN IMMEDIATE');
-      db.prepare(
-        `INSERT INTO entry_modification_history (
-           entry_id, ticket_number, action,
-           previous_vehicle_registration, previous_vehicle_type, previous_parking_amount,
-           new_vehicle_registration, new_vehicle_type, new_parking_amount,
-           modified_by_id, modified_by_username, modified_by_name, modified_by_role,
-           reason, is_undone, created_at
-         ) VALUES (?, ?, 'edit', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
-      ).run(
-        entryId,
-        String(existing.ticket_number),
-        prevReg,
-        currentDept,
-        prevAmount,
-        nextReg,
-        nextType,
-        nextAmount,
-        user.id,
-        user.username,
-        user.fullName,
-        user.role,
-        reason,
-        now
-      );
+      const mapped = withImmediateTx(() => {
+        const entryTokenDate = String(existing.token_date);
+        let nextTokenNumber = Number(existing.daily_token_number);
+        let nextTicketNumber = String(existing.ticket_number);
 
-      db.prepare(
-        `UPDATE parking_entries
-         SET vehicle_registration = ?,
-             vehicle_type = ?,
-             parking_amount = ?,
-             updated_at = ?,
-             last_edited_by_id = ?,
-             last_edited_by_name = ?,
-             edit_count = COALESCE(edit_count, 0) + 1,
-             has_undoable_edit = 1
-         WHERE id = ?`
-      ).run(nextReg, nextType, nextAmount, now, user.id, user.fullName, entryId);
+        if (nextType !== currentDept) {
+          const collision = db
+            .prepare(
+              'SELECT id FROM parking_entries WHERE token_date = ? AND vehicle_type = ? AND daily_token_number = ? AND id != ?'
+            )
+            .get(entryTokenDate, nextType, nextTokenNumber, entryId);
+          if (collision) {
+            const settingsRow = db
+              .prepare(
+                'SELECT car_token_start, motorcycle_token_start, car_token_prefix, motorcycle_token_prefix, token_reset_daily FROM settings WHERE id = 1'
+              )
+              .get() as Record<string, unknown>;
+            const tokenResetDaily =
+              settingsRow?.token_reset_daily === undefined ? true : Boolean(Number(settingsRow.token_reset_daily));
+            const counterScope = tokenResetDaily ? entryTokenDate : 'ALL';
+            const startNum = Math.max(
+              1,
+              Math.round(
+                nextType === 'car'
+                  ? Number(settingsRow?.car_token_start || 1)
+                  : Number(settingsRow?.motorcycle_token_start || 1)
+              )
+            );
+            const rawPrefix =
+              nextType === 'car'
+                ? String(settingsRow?.car_token_prefix || 'C')
+                : String(settingsRow?.motorcycle_token_prefix || 'M');
+            const prefix =
+              rawPrefix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4) ||
+              (nextType === 'car' ? 'C' : 'M');
+            const maxEntryRow = (
+              tokenResetDaily
+                ? db
+                    .prepare(
+                      'SELECT COALESCE(MAX(daily_token_number), 0) as max_tok FROM parking_entries WHERE token_date = ? AND vehicle_type = ?'
+                    )
+                    .get(entryTokenDate, nextType)
+                : db
+                    .prepare(
+                      'SELECT COALESCE(MAX(daily_token_number), 0) as max_tok FROM parking_entries WHERE vehicle_type = ?'
+                    )
+                    .get(nextType)
+            ) as { max_tok?: number } | undefined;
+            db.prepare(
+              `INSERT OR IGNORE INTO daily_token_counters (token_date, vehicle_type, last_assigned_number, updated_at)
+               VALUES (?, ?, 0, ?)`
+            ).run(counterScope, nextType, now);
+            const counterRow = db
+              .prepare('SELECT last_assigned_number FROM daily_token_counters WHERE token_date = ? AND vehicle_type = ?')
+              .get(counterScope, nextType) as { last_assigned_number: number } | undefined;
+            const lastAssigned = Math.max(Number(counterRow?.last_assigned_number || 0), Number(maxEntryRow?.max_tok || 0));
+            nextTokenNumber = lastAssigned === 0 ? startNum : Math.max(lastAssigned + 1, startNum);
+            while (
+              db
+                .prepare('SELECT id FROM parking_entries WHERE token_date = ? AND vehicle_type = ? AND daily_token_number = ?')
+                .get(entryTokenDate, nextType, nextTokenNumber)
+            ) {
+              nextTokenNumber++;
+            }
+            db.prepare(
+              `UPDATE daily_token_counters
+               SET last_assigned_number = MAX(last_assigned_number, ?), updated_at = ?
+               WHERE token_date = ? AND vehicle_type = ?`
+            ).run(nextTokenNumber, now, counterScope, nextType);
+            nextTicketNumber = `SYT-${prefix}-${entryTokenDate.replace(/-/g, '')}-${String(nextTokenNumber).padStart(4, '0')}`;
+          }
+        }
 
-      writeAuditLog(
-        user.id,
-        user.username,
-        user.role,
-        'EDIT_ENTRY',
-        `Edited ${String(existing.ticket_number)}: ${prevReg} (${currentDept}, Rs.${prevAmount}) -> ${nextReg} (${nextType}, Rs.${nextAmount})${reason ? ` [${reason}]` : ''}`
-      );
+        db.prepare(
+          `INSERT INTO entry_modification_history (
+             entry_id, ticket_number, action,
+             previous_vehicle_registration, previous_vehicle_type, previous_parking_amount,
+             new_vehicle_registration, new_vehicle_type, new_parking_amount,
+             modified_by_id, modified_by_username, modified_by_name, modified_by_role,
+             reason, is_undone, created_at
+           ) VALUES (?, ?, 'edit', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
+        ).run(
+          entryId,
+          nextTicketNumber,
+          prevReg,
+          currentDept,
+          prevAmount,
+          nextReg,
+          nextType,
+          nextAmount,
+          user.id,
+          user.username,
+          user.fullName,
+          user.role,
+          reason,
+          now
+        );
 
-      const updatedRow = db.prepare('SELECT * FROM parking_entries WHERE id = ?').get(entryId) as Record<
-        string,
-        unknown
-      >;
-      db.exec('COMMIT');
+        db.prepare(
+          `UPDATE parking_entries
+           SET vehicle_registration = ?,
+               vehicle_type = ?,
+               parking_amount = ?,
+               daily_token_number = ?,
+               ticket_number = ?,
+               updated_at = ?,
+               last_edited_by_id = ?,
+               last_edited_by_name = ?,
+               edit_count = COALESCE(edit_count, 0) + 1,
+               has_undoable_edit = 1
+           WHERE id = ?`
+        ).run(nextReg, nextType, nextAmount, nextTokenNumber, nextTicketNumber, now, user.id, user.fullName, entryId);
 
-      const mapped = mapEntryRow(updatedRow);
+        writeAuditLog(
+          user.id,
+          user.username,
+          user.role,
+          'EDIT_ENTRY',
+          `Edited ${nextTicketNumber}: ${prevReg} (${currentDept}, Rs.${prevAmount}) -> ${nextReg} (${nextType}, Rs.${nextAmount})${reason ? ` [${reason}]` : ''}`
+        );
+
+        enqueueDriveSync(String(existing.client_entry_id), String(existing.entry_pkt_date), 'upsert');
+
+        const updatedRow = db.prepare('SELECT * FROM parking_entries WHERE id = ?').get(entryId) as Record<
+          string,
+          unknown
+        >;
+        return mapEntryRow(updatedRow);
+      });
+
       broadcastRealtimeEvent('entry_updated', { entry: mapped });
       res.json({ entry: mapped });
     } catch (err) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // ignore
-      }
       console.error('Edit entry error:', err);
       res.status(500).json({ error: 'Failed to update parking entry.' });
     }
@@ -1525,8 +2319,8 @@ async function startServer() {
       return;
     }
 
-    const currentDept = String(existing.vehicle_type) as StaffDepartment;
-    if (!isOwnerRoute && user.role === 'staff' && user.department !== currentDept) {
+    const currentDept = String(existing.vehicle_type) as 'car' | 'motorcycle';
+    if (!isOwnerRoute && user.role === 'staff' && user.department !== 'both' && user.department !== currentDept) {
       writeAuditLog(
         user.id,
         user.username,
@@ -1553,93 +2347,164 @@ async function startServer() {
 
     const reason = String(req.body?.reason || '').trim().slice(0, 200);
     const prevReg = String(latestEdit.previous_vehicle_registration);
-    const prevType = String(latestEdit.previous_vehicle_type) as StaffDepartment;
+    const prevType = String(latestEdit.previous_vehicle_type) as 'car' | 'motorcycle';
     const prevAmount = Number(latestEdit.previous_parking_amount);
     const curReg = String(existing.vehicle_registration);
     const curAmount = Number(existing.parking_amount);
     const now = new Date().toISOString();
 
-    if (!isOwnerRoute && user.role === 'staff' && user.department !== prevType) {
+    if (!isOwnerRoute && user.role === 'staff' && user.department !== 'both' && user.department !== prevType) {
       res.status(403).json({ error: 'Cannot undo edit that crosses department boundaries.' });
       return;
     }
 
     try {
-      db.exec('BEGIN IMMEDIATE');
-      db.prepare(
-        `UPDATE entry_modification_history
-         SET is_undone = 1, undone_at = ?, undone_by_id = ?, undone_by_name = ?
-         WHERE id = ?`
-      ).run(now, user.id, user.fullName, Number(latestEdit.id));
+      const mapped = withImmediateTx(() => {
+        const entryTokenDate = String(existing.token_date);
+        let nextTokenNumber = Number(existing.daily_token_number);
+        let nextTicketNumber = String(existing.ticket_number);
 
-      const remainingRow = db
-        .prepare(
-          `SELECT COUNT(*) as cnt FROM entry_modification_history
-           WHERE entry_id = ? AND action = 'edit' AND is_undone = 0`
-        )
-        .get(entryId) as { cnt: number };
-      const stillHasUndoable = Number(remainingRow.cnt) > 0 ? 1 : 0;
+        if (prevType !== currentDept) {
+          const collision = db
+            .prepare(
+              'SELECT id FROM parking_entries WHERE token_date = ? AND vehicle_type = ? AND daily_token_number = ? AND id != ?'
+            )
+            .get(entryTokenDate, prevType, nextTokenNumber, entryId);
+          if (collision) {
+            const settingsRow = db
+              .prepare(
+                'SELECT car_token_start, motorcycle_token_start, car_token_prefix, motorcycle_token_prefix, token_reset_daily FROM settings WHERE id = 1'
+              )
+              .get() as Record<string, unknown>;
+            const tokenResetDaily =
+              settingsRow?.token_reset_daily === undefined ? true : Boolean(Number(settingsRow.token_reset_daily));
+            const counterScope = tokenResetDaily ? entryTokenDate : 'ALL';
+            const startNum = Math.max(
+              1,
+              Math.round(
+                prevType === 'car'
+                  ? Number(settingsRow?.car_token_start || 1)
+                  : Number(settingsRow?.motorcycle_token_start || 1)
+              )
+            );
+            const rawPrefix =
+              prevType === 'car'
+                ? String(settingsRow?.car_token_prefix || 'C')
+                : String(settingsRow?.motorcycle_token_prefix || 'M');
+            const prefix =
+              rawPrefix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4) ||
+              (prevType === 'car' ? 'C' : 'M');
+            const maxEntryRow = (
+              tokenResetDaily
+                ? db
+                    .prepare(
+                      'SELECT COALESCE(MAX(daily_token_number), 0) as max_tok FROM parking_entries WHERE token_date = ? AND vehicle_type = ?'
+                    )
+                    .get(entryTokenDate, prevType)
+                : db
+                    .prepare(
+                      'SELECT COALESCE(MAX(daily_token_number), 0) as max_tok FROM parking_entries WHERE vehicle_type = ?'
+                    )
+                    .get(prevType)
+            ) as { max_tok?: number } | undefined;
+            db.prepare(
+              `INSERT OR IGNORE INTO daily_token_counters (token_date, vehicle_type, last_assigned_number, updated_at)
+               VALUES (?, ?, 0, ?)`
+            ).run(counterScope, prevType, now);
+            const counterRow = db
+              .prepare('SELECT last_assigned_number FROM daily_token_counters WHERE token_date = ? AND vehicle_type = ?')
+              .get(counterScope, prevType) as { last_assigned_number: number } | undefined;
+            const lastAssigned = Math.max(Number(counterRow?.last_assigned_number || 0), Number(maxEntryRow?.max_tok || 0));
+            nextTokenNumber = lastAssigned === 0 ? startNum : Math.max(lastAssigned + 1, startNum);
+            while (
+              db
+                .prepare('SELECT id FROM parking_entries WHERE token_date = ? AND vehicle_type = ? AND daily_token_number = ?')
+                .get(entryTokenDate, prevType, nextTokenNumber)
+            ) {
+              nextTokenNumber++;
+            }
+            db.prepare(
+              `UPDATE daily_token_counters
+               SET last_assigned_number = MAX(last_assigned_number, ?), updated_at = ?
+               WHERE token_date = ? AND vehicle_type = ?`
+            ).run(nextTokenNumber, now, counterScope, prevType);
+            nextTicketNumber = `SYT-${prefix}-${entryTokenDate.replace(/-/g, '')}-${String(nextTokenNumber).padStart(4, '0')}`;
+          }
+        }
 
-      db.prepare(
-        `INSERT INTO entry_modification_history (
-           entry_id, ticket_number, action,
-           previous_vehicle_registration, previous_vehicle_type, previous_parking_amount,
-           new_vehicle_registration, new_vehicle_type, new_parking_amount,
-           modified_by_id, modified_by_username, modified_by_name, modified_by_role,
-           reason, is_undone, created_at
-         ) VALUES (?, ?, 'undo_edit', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
-      ).run(
-        entryId,
-        String(existing.ticket_number),
-        curReg,
-        currentDept,
-        curAmount,
-        prevReg,
-        prevType,
-        prevAmount,
-        user.id,
-        user.username,
-        user.fullName,
-        user.role,
-        reason || `Restored prior snapshot #${Number(latestEdit.id)}`,
-        now
-      );
+        db.prepare(
+          `UPDATE entry_modification_history
+           SET is_undone = 1, undone_at = ?, undone_by_id = ?, undone_by_name = ?
+           WHERE id = ?`
+        ).run(now, user.id, user.fullName, Number(latestEdit.id));
 
-      db.prepare(
-        `UPDATE parking_entries
-         SET vehicle_registration = ?,
-             vehicle_type = ?,
-             parking_amount = ?,
-             updated_at = ?,
-             last_edited_by_id = ?,
-             last_edited_by_name = ?,
-             has_undoable_edit = ?
-         WHERE id = ?`
-      ).run(prevReg, prevType, prevAmount, now, user.id, user.fullName, stillHasUndoable, entryId);
+        const remainingRow = db
+          .prepare(
+            `SELECT COUNT(*) as cnt FROM entry_modification_history
+             WHERE entry_id = ? AND action = 'edit' AND is_undone = 0`
+          )
+          .get(entryId) as { cnt: number };
+        const stillHasUndoable = Number(remainingRow.cnt) > 0 ? 1 : 0;
 
-      writeAuditLog(
-        user.id,
-        user.username,
-        user.role,
-        'UNDO_EDIT_ENTRY',
-        `Undid edit on ${String(existing.ticket_number)}: restored ${curReg} -> ${prevReg}`
-      );
+        db.prepare(
+          `INSERT INTO entry_modification_history (
+             entry_id, ticket_number, action,
+             previous_vehicle_registration, previous_vehicle_type, previous_parking_amount,
+             new_vehicle_registration, new_vehicle_type, new_parking_amount,
+             modified_by_id, modified_by_username, modified_by_name, modified_by_role,
+             reason, is_undone, created_at
+           ) VALUES (?, ?, 'undo_edit', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
+        ).run(
+          entryId,
+          nextTicketNumber,
+          curReg,
+          currentDept,
+          curAmount,
+          prevReg,
+          prevType,
+          prevAmount,
+          user.id,
+          user.username,
+          user.fullName,
+          user.role,
+          reason || `Restored prior snapshot #${Number(latestEdit.id)}`,
+          now
+        );
 
-      const updatedRow = db.prepare('SELECT * FROM parking_entries WHERE id = ?').get(entryId) as Record<
-        string,
-        unknown
-      >;
-      db.exec('COMMIT');
+        db.prepare(
+          `UPDATE parking_entries
+           SET vehicle_registration = ?,
+               vehicle_type = ?,
+               parking_amount = ?,
+               daily_token_number = ?,
+               ticket_number = ?,
+               updated_at = ?,
+               last_edited_by_id = ?,
+               last_edited_by_name = ?,
+               has_undoable_edit = ?
+           WHERE id = ?`
+        ).run(prevReg, prevType, prevAmount, nextTokenNumber, nextTicketNumber, now, user.id, user.fullName, stillHasUndoable, entryId);
 
-      const mapped = mapEntryRow(updatedRow);
+        writeAuditLog(
+          user.id,
+          user.username,
+          user.role,
+          'UNDO_EDIT_ENTRY',
+          `Undid edit on ${nextTicketNumber}: restored ${curReg} -> ${prevReg}`
+        );
+
+        enqueueDriveSync(String(existing.client_entry_id), String(existing.entry_pkt_date), 'upsert');
+
+        const updatedRow = db.prepare('SELECT * FROM parking_entries WHERE id = ?').get(entryId) as Record<
+          string,
+          unknown
+        >;
+        return mapEntryRow(updatedRow);
+      });
+
       broadcastRealtimeEvent('entry_updated', { entry: mapped });
       res.json({ entry: mapped });
     } catch (err) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // ignore
-      }
       console.error('Undo entry edit error:', err);
       res.status(500).json({ error: 'Failed to undo edit.' });
     }
@@ -1661,8 +2526,8 @@ async function startServer() {
       return;
     }
 
-    const currentDept = String(existing.vehicle_type) as StaffDepartment;
-    if (!isOwnerRoute && user.role === 'staff' && user.department !== currentDept) {
+    const currentDept = String(existing.vehicle_type) as 'car' | 'motorcycle';
+    if (!isOwnerRoute && user.role === 'staff' && user.department !== 'both' && user.department !== currentDept) {
       writeAuditLog(
         user.id,
         user.username,
@@ -1716,10 +2581,19 @@ async function startServer() {
         'DELETE_ENTRY',
         `Deleted ${String(existing.ticket_number)} (${String(existing.vehicle_registration)})${reason ? ` [${reason}]` : ''}`
       );
+      enqueueDriveSync(String(existing.client_entry_id), String(existing.entry_pkt_date), 'delete');
+
+      const deletedRow = db.prepare('SELECT * FROM parking_entries WHERE id = ?').get(entryId) as
+        | Record<string, unknown>
+        | undefined;
       db.exec('COMMIT');
 
-      broadcastRealtimeEvent('entry_deleted', { entryId });
-      res.json({ ok: true, entryId });
+      const mappedDeleted = deletedRow ? mapEntryRow(deletedRow) : undefined;
+      broadcastRealtimeEvent('entry_deleted', {
+        entryId,
+        entry: mappedDeleted,
+      });
+      res.json({ ok: true, entryId, entry: mappedDeleted });
     } catch (err) {
       try {
         db.exec('ROLLBACK');
@@ -1738,49 +2612,32 @@ async function startServer() {
   // Staff Parking History (Permission: viewHistory)
   app.get('/api/staff/entries', requireAuth, requirePermission('viewHistory'), (req: AuthedRequest, res) => {
     const user = req.user!;
-    const search = String(req.query.search || '').trim().toUpperCase();
-    const startDate = String(req.query.startDate || '');
-    const endDate = String(req.query.endDate || '');
-    const limit = Math.min(1000, Math.max(1, Number(req.query.limit || 200)));
-    const offset = Math.max(0, Number(req.query.offset || 0));
-
-    const whereClauses: string[] = ['COALESCE(is_deleted, 0) = 0'];
-    const params: Array<string | number> = [];
-
-    if (user.role === 'staff' && user.department) {
-      whereClauses.push('vehicle_type = ?');
-      params.push(user.department);
-    }
-    if (search) {
-      whereClauses.push('(UPPER(vehicle_registration) LIKE ? OR UPPER(ticket_number) LIKE ? OR CAST(daily_token_number AS TEXT) = ?)');
-      params.push(`%${search}%`, `%${search}%`, search);
-    }
-    if (/^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
-      whereClauses.push('entry_pkt_date >= ?');
-      params.push(startDate);
-    }
-    if (/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
-      whereClauses.push('entry_pkt_date <= ?');
-      params.push(endDate);
-    }
-
-    const whereSql = `WHERE ${whereClauses.join(' AND ')}`;
-    const summary = db
-      .prepare(`SELECT COUNT(*) as total_count, COALESCE(SUM(parking_amount), 0) as total_amount FROM parking_entries ${whereSql}`)
-      .get(...params) as Record<string, unknown>;
-
-    const rows = db
-      .prepare(`SELECT * FROM parking_entries ${whereSql} ORDER BY id DESC LIMIT ? OFFSET ?`)
-      .all(...params, limit, offset) as Array<Record<string, unknown>>;
-
     const financialAllowed = user.role === 'owner' || user.permissions.viewFinancialReports;
+    const isScopedSingleDept = user.role === 'staff' && Boolean(user.department) && user.department !== 'both';
+    const scopedDepartment = isScopedSingleDept && user.department ? (user.department as 'car' | 'motorcycle') : null;
+
+    const result = executeHistoryQuery({
+      search: String(req.query.search || ''),
+      vehicleType: String(req.query.vehicleType || 'all').toLowerCase(),
+      staffId: 'all',
+      datePreset: String(req.query.datePreset || ''),
+      startDate: String(req.query.startDate || ''),
+      endDate: String(req.query.endDate || ''),
+      exactDate: String(req.query.exactDate || ''),
+      startTime: String(req.query.startTime || ''),
+      endTime: String(req.query.endTime || ''),
+      includeDeleted: false,
+      sort: String(req.query.sort || 'date_desc'),
+      limit: Math.min(5000, Math.max(1, Number(req.query.limit || 50))),
+      offset: Math.max(0, Number(req.query.offset || 0)),
+      financialAllowed,
+      scopedDepartment,
+    });
 
     res.json({
       department: user.department,
       financialAllowed,
-      totalCount: Number(summary.total_count),
-      totalAmount: financialAllowed ? Number(summary.total_amount) : 0,
-      records: rows.map(mapEntryRow),
+      ...result,
     });
   });
 
@@ -1813,7 +2670,7 @@ async function startServer() {
       res.status(404).json({ error: 'Entry not found.' });
       return;
     }
-    if (user.role === 'staff' && user.department !== String(entryRow.vehicle_type)) {
+    if (user.role === 'staff' && user.department !== 'both' && user.department !== String(entryRow.vehicle_type)) {
       res.status(403).json({ error: 'Access denied: Cross-department history access blocked.' });
       return;
     }
@@ -1842,6 +2699,7 @@ async function startServer() {
 
   // Staff Department Reports (Daily / Weekly / Monthly / Annual + Financial gating)
   app.get('/api/staff/reports', requireAuth, (req: AuthedRequest, res) => {
+    ensurePktMidnightRollover('request_guard');
     const user = req.user!;
     const range = String(req.query.range || 'daily');
     let requiredPerm: StaffPermissionKey = 'viewDailyReports';
@@ -1872,9 +2730,16 @@ async function startServer() {
     else if (range === 'monthly') startDate = shiftDateStr(todayPkt, -29);
     else if (range === 'annual') startDate = shiftDateStr(todayPkt, -364);
 
-    const isStaff = user.role === 'staff';
-    const deptClause = isStaff && user.department ? 'AND vehicle_type = ?' : '';
-    const baseParams: Array<string> = isStaff && user.department ? [startDate, endDate, user.department] : [startDate, endDate];
+    const requestedVehicleType = String(req.query.vehicleType || '').trim().toLowerCase();
+    const isScopedSingleDept = user.role === 'staff' && Boolean(user.department) && user.department !== 'both';
+    const effectiveDept =
+      isScopedSingleDept && user.department
+        ? user.department
+        : requestedVehicleType === 'car' || requestedVehicleType === 'motorcycle'
+        ? requestedVehicleType
+        : null;
+    const deptClause = effectiveDept ? 'AND vehicle_type = ?' : '';
+    const baseParams: Array<string> = effectiveDept ? [startDate, endDate, effectiveDept] : [startDate, endDate];
 
     const totalsRow = db
       .prepare(
@@ -1952,13 +2817,17 @@ async function startServer() {
     const startDate = String(req.query.startDate || '');
     const endDate = String(req.query.endDate || '');
     const search = String(req.query.search || '').trim().toUpperCase();
+    const requestedVehicleType = String(req.query.vehicleType || '').trim().toLowerCase();
 
     const whereClauses: string[] = ['COALESCE(is_deleted, 0) = 0'];
     const params: Array<string | number> = [];
 
-    if (user.role === 'staff' && user.department) {
+    if (user.role === 'staff' && user.department && user.department !== 'both') {
       whereClauses.push('vehicle_type = ?');
       params.push(user.department);
+    } else if (requestedVehicleType === 'car' || requestedVehicleType === 'motorcycle') {
+      whereClauses.push('vehicle_type = ?');
+      params.push(requestedVehicleType);
     }
     if (search) {
       whereClauses.push('(UPPER(vehicle_registration) LIKE ? OR UPPER(ticket_number) LIKE ?)');
@@ -1975,7 +2844,7 @@ async function startServer() {
 
     const whereSql = `WHERE ${whereClauses.join(' AND ')}`;
     const rows = db
-      .prepare(`SELECT * FROM parking_entries ${whereSql} ORDER BY id DESC LIMIT 2000`)
+      .prepare(`SELECT * FROM parking_entries ${whereSql} ORDER BY id DESC LIMIT 10000`)
       .all(...params) as Array<Record<string, unknown>>;
 
     const financialAllowed = user.role === 'owner' || user.permissions.viewFinancialReports;
@@ -2003,9 +2872,9 @@ async function startServer() {
   // Staff Activity Logs (Permission: viewStaffActivityLogs; strictly scoped to same department)
   app.get('/api/staff/activity-logs', requireAuth, requirePermission('viewStaffActivityLogs'), (req: AuthedRequest, res) => {
     const user = req.user!;
-    const isStaff = user.role === 'staff' && Boolean(user.department);
+    const isScopedSingleDept = user.role === 'staff' && Boolean(user.department) && user.department !== 'both';
 
-    const modRows = isStaff
+    const modRows = isScopedSingleDept
       ? (db
           .prepare(
             `SELECT emh.* FROM entry_modification_history emh
@@ -2018,7 +2887,7 @@ async function startServer() {
           .prepare('SELECT * FROM entry_modification_history ORDER BY id DESC LIMIT 150')
           .all() as Array<Record<string, unknown>>);
 
-    const loginRows = isStaff
+    const loginRows = isScopedSingleDept
       ? (db
           .prepare(
             `SELECT * FROM login_history
@@ -2050,8 +2919,9 @@ async function startServer() {
   // Staff Team Management (Permission: manageOtherStaff; strictly same department, NEVER modifies permissions)
   app.get('/api/staff/team', requireAuth, requirePermission('manageOtherStaff'), (req: AuthedRequest, res) => {
     const user = req.user!;
-    const deptFilter = user.role === 'staff' && user.department ? 'AND u.department = ?' : '';
-    const params = user.role === 'staff' && user.department ? [user.department] : [];
+    const isScopedSingleDept = user.role === 'staff' && Boolean(user.department) && user.department !== 'both';
+    const deptFilter = isScopedSingleDept ? 'AND u.department = ?' : '';
+    const params = isScopedSingleDept && user.department ? [user.department] : [];
 
     const rows = db
       .prepare(
@@ -2100,15 +2970,21 @@ async function startServer() {
     const username = String(req.body?.username || '').trim().toLowerCase();
     const fullName = String(req.body?.fullName || '').trim();
     const password = String(req.body?.password || '');
-    const pin = String(req.body?.pin || '').trim();
     const targetDept: StaffDepartment =
-      user.role === 'staff' && user.department
+      user.role === 'staff' && user.department && user.department !== 'both'
         ? user.department
         : req.body?.department === 'motorcycle'
         ? 'motorcycle'
+        : req.body?.department === 'both' && (user.role === 'owner' || user.department === 'both')
+        ? 'both'
         : 'car';
 
-    if (user.role === 'staff' && req.body?.department && req.body.department !== user.department) {
+    if (
+      user.role === 'staff' &&
+      user.department !== 'both' &&
+      req.body?.department &&
+      req.body.department !== user.department
+    ) {
       res.status(403).json({ error: `You can only create staff within the ${user.department} department.` });
       return;
     }
@@ -2124,16 +3000,8 @@ async function startServer() {
       res.status(400).json({ error: 'Password must be at least 4 characters.' });
       return;
     }
-    if (pin && !/^\d{4,8}$/.test(pin)) {
-      res.status(400).json({ error: 'Optional passcode must be 4 to 8 digits.' });
-      return;
-    }
     if (db.prepare('SELECT id FROM users WHERE username = ?').get(username)) {
       res.status(409).json({ error: 'Username already exists.' });
-      return;
-    }
-    if (pin && isStaffPinInUse(pin)) {
-      res.status(409).json({ error: 'This passcode is already assigned to another staff member.' });
       return;
     }
 
@@ -2141,9 +3009,9 @@ async function startServer() {
     const insertRes = db
       .prepare(
         `INSERT INTO users (username, full_name, password_hash, pin_hash, role, department, is_active, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'staff', ?, 1, ?, ?)`
+         VALUES (?, ?, ?, NULL, 'staff', ?, 1, ?, ?)`
       )
-      .run(username, fullName, hashSecret(password), pin ? hashSecret(pin) : null, targetDept, now, now);
+      .run(username, fullName, hashSecret(password), targetDept, now, now);
 
     const newId = Number(insertRes.lastInsertRowid);
     // New accounts created by delegated staff always receive zero permissions (Owner grants permissions)
@@ -2204,7 +3072,11 @@ async function startServer() {
       res.status(404).json({ error: 'Staff account not found or permanently revoked.' });
       return;
     }
-    if (user.role === 'staff' && user.department !== String(existing.department || 'car')) {
+    if (
+      user.role === 'staff' &&
+      user.department !== 'both' &&
+      user.department !== String(existing.department || 'car')
+    ) {
       res.status(403).json({ error: 'Access denied: Cannot manage staff from another department.' });
       return;
     }
@@ -2212,7 +3084,6 @@ async function startServer() {
     const fullName = req.body?.fullName !== undefined ? String(req.body.fullName).trim() : String(existing.full_name);
     const isActive = req.body?.isActive !== undefined ? Boolean(req.body.isActive) : Boolean(existing.is_active);
     const newPassword = req.body?.password ? String(req.body.password) : '';
-    const newPin = req.body?.pin ? String(req.body.pin).trim() : '';
 
     if (fullName.length < 2) {
       res.status(400).json({ error: 'Full name must be at least 2 characters.' });
@@ -2222,22 +3093,13 @@ async function startServer() {
       res.status(400).json({ error: 'New password must be at least 4 characters.' });
       return;
     }
-    if (newPin && !/^\d{4,8}$/.test(newPin)) {
-      res.status(400).json({ error: 'New passcode must be 4 to 8 digits.' });
-      return;
-    }
-    if (newPin && isStaffPinInUse(newPin, targetId)) {
-      res.status(409).json({ error: 'This passcode is already assigned to another staff member.' });
-      return;
-    }
 
     const passwordHash = newPassword ? hashSecret(newPassword) : String(existing.password_hash);
-    const pinHash = newPin ? hashSecret(newPin) : existing.pin_hash ? String(existing.pin_hash) : null;
     const now = new Date().toISOString();
 
     db.prepare(
-      `UPDATE users SET full_name = ?, is_active = ?, password_hash = ?, pin_hash = ?, updated_at = ? WHERE id = ?`
-    ).run(fullName, isActive ? 1 : 0, passwordHash, pinHash, now, targetId);
+      `UPDATE users SET full_name = ?, is_active = ?, password_hash = ?, pin_hash = NULL, updated_at = ? WHERE id = ?`
+    ).run(fullName, isActive ? 1 : 0, passwordHash, now, targetId);
 
     writeAuditLog(
       user.id,
@@ -2257,6 +3119,7 @@ async function startServer() {
 
   // Analytics Dashboard (Excludes soft-deleted entries)
   app.get('/api/owner/analytics', requireOwner, (req, res) => {
+    ensurePktMidnightRollover('request_guard');
     const period = String(req.query.period || 'today');
     const todayPkt = getPktDateStr();
     let startDate = todayPkt;
@@ -2282,6 +3145,12 @@ async function startServer() {
       endDate = todayPkt;
     } else if (period === 'lastYear') {
       startDate = shiftDateStr(todayPkt, -364);
+      endDate = todayPkt;
+    } else if (period === 'last2years') {
+      startDate = shiftDateStr(todayPkt, -729);
+      endDate = todayPkt;
+    } else if (period === 'last3years') {
+      startDate = shiftDateStr(todayPkt, -1094);
       endDate = todayPkt;
     } else if (period === 'custom') {
       const qStart = String(req.query.startDate || todayPkt);
@@ -2315,6 +3184,40 @@ async function startServer() {
 
     const cur = totalsQuery.get(startDate, endDate) as Record<string, unknown>;
     const prev = totalsQuery.get(prevStartDate, prevEndDate) as Record<string, unknown>;
+
+    const todayRow = db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(CASE WHEN vehicle_type = 'car' THEN 1 ELSE 0 END), 0) as car_count,
+           COALESCE(SUM(CASE WHEN vehicle_type = 'motorcycle' THEN 1 ELSE 0 END), 0) as motorcycle_count,
+           COUNT(*) as total_vehicles,
+           COALESCE(SUM(CASE WHEN vehicle_type = 'car' THEN parking_amount ELSE 0 END), 0) as car_income,
+           COALESCE(SUM(CASE WHEN vehicle_type = 'motorcycle' THEN parking_amount ELSE 0 END), 0) as motorcycle_income,
+           COALESCE(SUM(parking_amount), 0) as total_income
+         FROM parking_entries
+         WHERE entry_pkt_date = ? AND COALESCE(is_deleted, 0) = 0`
+      )
+      .get(todayPkt) as Record<string, unknown>;
+
+    const monthPrefix = `${todayPkt.slice(0, 7)}-`;
+    const monthRow = db
+      .prepare(
+        `SELECT COALESCE(SUM(parking_amount), 0) as month_income
+         FROM parking_entries
+         WHERE entry_pkt_date LIKE ? AND COALESCE(is_deleted, 0) = 0`
+      )
+      .get(`${monthPrefix}%`) as Record<string, unknown>;
+
+    const overallRow = db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(CASE WHEN vehicle_type = 'car' THEN parking_amount ELSE 0 END), 0) as overall_car_income,
+           COALESCE(SUM(CASE WHEN vehicle_type = 'motorcycle' THEN parking_amount ELSE 0 END), 0) as overall_motorcycle_income,
+           COALESCE(SUM(parking_amount), 0) as overall_income
+         FROM parking_entries
+         WHERE COALESCE(is_deleted, 0) = 0`
+      )
+      .get() as Record<string, unknown>;
 
     const dailyRows = db
       .prepare(
@@ -2379,6 +3282,18 @@ async function startServer() {
       period,
       startDate,
       endDate,
+      liveSummary: {
+        todayCars: Number(todayRow.car_count),
+        todayMotorcycles: Number(todayRow.motorcycle_count),
+        todayVehicles: Number(todayRow.total_vehicles),
+        todayIncome: Number(todayRow.total_income),
+        todayCarIncome: Number(todayRow.car_income),
+        todayMotorcycleIncome: Number(todayRow.motorcycle_income),
+        monthIncome: Number(monthRow.month_income),
+        overallIncome: Number(overallRow.overall_income),
+        overallCarIncome: Number(overallRow.overall_car_income),
+        overallMotorcycleIncome: Number(overallRow.overall_motorcycle_income),
+      },
       totals: mapTotals(cur),
       previousTotals: mapTotals(prev),
       dailySeries: dailyRows.map((r) => {
@@ -2406,68 +3321,26 @@ async function startServer() {
     });
   });
 
-  // Searchable Parking Records (Parameterized SQL, No Exit Records)
+  // Searchable Parking Records (Parameterized SQL, All Presets, Time Range, Sorting & Pagination)
   app.get('/api/owner/records', requireOwner, (req, res) => {
-    const search = String(req.query.search || '').trim().toUpperCase();
-    const vehicleType = String(req.query.vehicleType || 'all');
-    const staffId = String(req.query.staffId || 'all');
-    const startDate = String(req.query.startDate || '');
-    const endDate = String(req.query.endDate || '');
-    const includeDeleted = req.query.includeDeleted === '1';
-    const limit = Math.min(2000, Math.max(1, Number(req.query.limit || 100)));
-    const offset = Math.max(0, Number(req.query.offset || 0));
-
-    const whereClauses: string[] = [];
-    const params: Array<string | number> = [];
-
-    if (!includeDeleted) {
-      whereClauses.push('COALESCE(is_deleted, 0) = 0');
-    }
-    if (search) {
-      whereClauses.push('(UPPER(vehicle_registration) LIKE ? OR UPPER(ticket_number) LIKE ? OR CAST(daily_token_number AS TEXT) = ?)');
-      params.push(`%${search}%`, `%${search}%`, search);
-    }
-    if (vehicleType === 'car' || vehicleType === 'motorcycle') {
-      whereClauses.push('vehicle_type = ?');
-      params.push(vehicleType);
-    }
-    if (staffId !== 'all' && /^\d+$/.test(staffId)) {
-      whereClauses.push('staff_id = ?');
-      params.push(Number(staffId));
-    }
-    if (/^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
-      whereClauses.push('entry_pkt_date >= ?');
-      params.push(startDate);
-    }
-    if (/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
-      whereClauses.push('entry_pkt_date <= ?');
-      params.push(endDate);
-    }
-
-    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
-
-    const summary = db
-      .prepare(
-        `SELECT
-           COUNT(*) as total_count,
-           COALESCE(SUM(CASE WHEN COALESCE(is_deleted, 0) = 0 THEN parking_amount ELSE 0 END), 0) as total_amount
-         FROM parking_entries ${whereSql}`
-      )
-      .get(...params) as Record<string, unknown>;
-
-    const rows = db
-      .prepare(
-        `SELECT * FROM parking_entries ${whereSql}
-         ORDER BY id DESC
-         LIMIT ? OFFSET ?`
-      )
-      .all(...params, limit, offset) as Array<Record<string, unknown>>;
-
-    res.json({
-      totalCount: Number(summary.total_count),
-      totalAmount: Number(summary.total_amount),
-      records: rows.map(mapEntryRow),
+    const result = executeHistoryQuery({
+      search: String(req.query.search || ''),
+      vehicleType: String(req.query.vehicleType || 'all').toLowerCase(),
+      staffId: String(req.query.staffId || 'all'),
+      datePreset: String(req.query.datePreset || ''),
+      startDate: String(req.query.startDate || ''),
+      endDate: String(req.query.endDate || ''),
+      exactDate: String(req.query.exactDate || ''),
+      startTime: String(req.query.startTime || ''),
+      endTime: String(req.query.endTime || ''),
+      includeDeleted: req.query.includeDeleted === '1',
+      sort: String(req.query.sort || 'date_desc'),
+      limit: Math.min(10000, Math.max(1, Number(req.query.limit || 50))),
+      offset: Math.max(0, Number(req.query.offset || 0)),
+      financialAllowed: true,
     });
+
+    res.json(result);
   });
 
   // Owner Entry Edit, Undo Edit, History, Soft-Delete & Restore
@@ -2536,6 +3409,8 @@ async function startServer() {
         'RESTORE_ENTRY',
         `Restored deleted entry ${String(existing.ticket_number)} (${String(existing.vehicle_registration)})`
       );
+      enqueueDriveSync(String(existing.client_entry_id), String(existing.entry_pkt_date), 'upsert');
+
       const restored = db.prepare('SELECT * FROM parking_entries WHERE id = ?').get(entryId) as Record<
         string,
         unknown
@@ -2666,6 +3541,91 @@ async function startServer() {
     res.json({ settings: mapped });
   });
 
+  // Update Business Name, Receipt Layout & Token Sequence Settings
+  app.put('/api/owner/settings/general', requireOwner, (req: AuthedRequest, res) => {
+    const existingRow = db.prepare('SELECT * FROM settings WHERE id = 1').get() as Record<string, unknown>;
+    const businessName = String(req.body?.businessName ?? existingRow.business_name ?? 'SHEIKH YASEEN TOWER')
+      .trim()
+      .slice(0, 64);
+    const receiptHeader = String(req.body?.receiptHeader ?? existingRow.receipt_header ?? 'PARKING RECEIPT')
+      .trim()
+      .slice(0, 64);
+    const receiptFooter = String(req.body?.receiptFooter ?? existingRow.receipt_footer ?? 'Thankyou For parking')
+      .trim()
+      .slice(0, 80);
+    const receiptShowCharges =
+      req.body?.receiptShowCharges !== undefined
+        ? Boolean(req.body.receiptShowCharges)
+        : Boolean(Number(existingRow.receipt_show_charges ?? 1));
+
+    const carTokenStart = Math.max(1, Math.round(Number(req.body?.carTokenStart ?? existingRow.car_token_start ?? 1)));
+    const motorcycleTokenStart = Math.max(
+      1,
+      Math.round(Number(req.body?.motorcycleTokenStart ?? existingRow.motorcycle_token_start ?? 1))
+    );
+    const carTokenPrefix =
+      String(req.body?.carTokenPrefix ?? existingRow.car_token_prefix ?? 'C')
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '')
+        .slice(0, 4) || 'C';
+    const motorcycleTokenPrefix =
+      String(req.body?.motorcycleTokenPrefix ?? existingRow.motorcycle_token_prefix ?? 'M')
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '')
+        .slice(0, 4) || 'M';
+    const tokenResetDaily =
+      req.body?.tokenResetDaily !== undefined
+        ? Boolean(req.body.tokenResetDaily)
+        : Boolean(Number(existingRow.token_reset_daily ?? 1));
+
+    if (!businessName) {
+      res.status(400).json({ error: 'Business name cannot be empty.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    db.prepare(
+      `UPDATE settings
+       SET business_name = ?,
+           receipt_header = ?,
+           receipt_footer = ?,
+           receipt_show_charges = ?,
+           car_token_start = ?,
+           motorcycle_token_start = ?,
+           car_token_prefix = ?,
+           motorcycle_token_prefix = ?,
+           token_reset_daily = ?,
+           updated_at = ?
+       WHERE id = 1`
+    ).run(
+      businessName,
+      receiptHeader || 'PARKING RECEIPT',
+      receiptFooter || 'Thankyou For parking',
+      receiptShowCharges ? 1 : 0,
+      carTokenStart,
+      motorcycleTokenStart,
+      carTokenPrefix,
+      motorcycleTokenPrefix,
+      tokenResetDaily ? 1 : 0,
+      now
+    );
+
+    writeAuditLog(
+      req.user!.id,
+      req.user!.username,
+      'owner',
+      'UPDATE_GENERAL_SETTINGS',
+      `Business=${businessName}, CarStart=${carTokenStart}(${carTokenPrefix}), MotoStart=${motorcycleTokenStart}(${motorcycleTokenPrefix}), ResetDaily=${tokenResetDaily}`
+    );
+
+    const row = db.prepare('SELECT * FROM settings WHERE id = 1').get() as Record<string, unknown>;
+    const mapped = mapSettingsRow(row);
+    broadcastRealtimeEvent('settings_updated', { settings: mapped });
+    res.json({ settings: mapped });
+  });
+
   // Staff Control Center: List All Staff + Department, Revocation, Permissions & Activity Stats
   app.get('/api/owner/staff', requireOwner, (_req, res) => {
     const rows = db
@@ -2718,6 +3678,107 @@ async function startServer() {
         revoked: mapped.filter((s) => Boolean(s.revokedAt)).length,
         carCount: mapped.filter((s) => s.department === 'car').length,
         motorcycleCount: mapped.filter((s) => s.department === 'motorcycle').length,
+        bothCount: mapped.filter((s) => s.department === 'both').length,
+      },
+    });
+  });
+
+  // Owner: Manage Car & Motorcycle Panel Passwords and Enable/Disable Access
+  app.get('/api/owner/department-panels', requireOwner, (_req, res) => {
+    res.json({
+      panels: {
+        car: formatDepartmentPanelStatus('car'),
+        motorcycle: formatDepartmentPanelStatus('motorcycle'),
+      },
+    });
+  });
+
+  app.put('/api/owner/department-panels/:department', requireOwner, (req: AuthedRequest, res) => {
+    const deptRaw = String(req.params.department || '').trim().toLowerCase();
+    if (deptRaw !== 'car' && deptRaw !== 'motorcycle') {
+      res.status(400).json({ error: 'Department must be car or motorcycle.' });
+      return;
+    }
+    const department = deptRaw as StaffDepartment;
+    const deptLabel = department === 'car' ? 'Car Parking Panel' : 'Motorcycle Parking Panel';
+
+    const hasPasswordField = typeof req.body?.password === 'string' && req.body.password.length > 0;
+    const resetPassword = Boolean(req.body?.resetPassword);
+    const hasIsEnabled = typeof req.body?.isEnabled === 'boolean';
+
+    if (!hasPasswordField && !resetPassword && !hasIsEnabled) {
+      res.status(400).json({ error: 'Provide a new password, reset request, or enable/disable toggle.' });
+      return;
+    }
+
+    if (hasPasswordField && String(req.body.password).length < 4) {
+      res.status(400).json({ error: `${deptLabel} password must be at least 4 characters.` });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const existingPanel = getDepartmentPanelRow(department);
+    const currentEnabled = existingPanel ? Number(existingPanel.is_enabled) === 1 : true;
+    const nextEnabled = hasIsEnabled ? Boolean(req.body.isEnabled) : currentEnabled;
+
+    let nextPasswordHash = existingPanel?.password_hash ? String(existingPanel.password_hash) : null;
+    const auditActions: string[] = [];
+
+    if (resetPassword) {
+      nextPasswordHash = null;
+      auditActions.push('password reset/cleared');
+    } else if (hasPasswordField) {
+      nextPasswordHash = hashSecret(String(req.body.password));
+      auditActions.push('password updated');
+    }
+
+    if (hasIsEnabled && nextEnabled !== currentEnabled) {
+      auditActions.push(nextEnabled ? 'panel enabled' : 'panel disabled');
+    }
+
+    const staffRow = ensureDepartmentPanelStaff(department, nextPasswordHash);
+    const staffId = Number(staffRow.id);
+
+    if (hasPasswordField && nextPasswordHash) {
+      db.prepare('UPDATE users SET password_hash = ?, pin_hash = NULL, is_active = 1, updated_at = ? WHERE id = ?').run(
+        nextPasswordHash,
+        now,
+        staffId
+      );
+    } else if (hasIsEnabled && nextEnabled) {
+      db.prepare('UPDATE users SET is_active = 1, updated_at = ? WHERE id = ?').run(now, staffId);
+    }
+
+    if (resetPassword) {
+      db.prepare('DELETE FROM staff_devices WHERE staff_id = ?').run(staffId);
+    }
+
+    db.prepare(
+      `INSERT INTO department_panels (department, password_hash, is_enabled, staff_id, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(department) DO UPDATE SET
+         password_hash = excluded.password_hash,
+         is_enabled = excluded.is_enabled,
+         staff_id = excluded.staff_id,
+         updated_at = excluded.updated_at`
+    ).run(department, nextPasswordHash, nextEnabled ? 1 : 0, staffId, now);
+
+    writeAuditLog(
+      req.user!.id,
+      req.user!.username,
+      'owner',
+      'UPDATE_DEPARTMENT_PANEL',
+      `${deptLabel}: ${auditActions.join(', ')}`
+    );
+
+    broadcastRealtimeEvent('staff_updated', { action: 'panel_updated', department, staffId });
+    broadcastRealtimeEvent('permissions_updated', { staffId });
+
+    res.json({
+      panel: formatDepartmentPanelStatus(department),
+      panels: {
+        car: formatDepartmentPanelStatus('car'),
+        motorcycle: formatDepartmentPanelStatus('motorcycle'),
       },
     });
   });
@@ -2727,12 +3788,11 @@ async function startServer() {
     const username = String(req.body?.username || '').trim().toLowerCase();
     const fullName = String(req.body?.fullName || '').trim();
     const password = String(req.body?.password || '');
-    const pin = String(req.body?.pin || '').trim();
     const departmentRaw = String(req.body?.department || '').trim().toLowerCase();
     const requestedPermissions = sanitizeRequestedPermissions(req.body?.permissions);
 
-    if (departmentRaw !== 'car' && departmentRaw !== 'motorcycle') {
-      res.status(400).json({ error: 'Department must be car or motorcycle.' });
+    if (departmentRaw !== 'car' && departmentRaw !== 'motorcycle' && departmentRaw !== 'both') {
+      res.status(400).json({ error: 'Department must be car, motorcycle, or both.' });
       return;
     }
     const department = departmentRaw as StaffDepartment;
@@ -2749,10 +3809,6 @@ async function startServer() {
       res.status(400).json({ error: 'Staff password must be at least 4 characters.' });
       return;
     }
-    if (pin && !/^\d{4,8}$/.test(pin)) {
-      res.status(400).json({ error: 'Optional gate passcode must be 4 to 8 digits.' });
-      return;
-    }
 
     const existingUser = db.prepare('SELECT id FROM users WHERE username = ?').get(username);
     if (existingUser) {
@@ -2760,18 +3816,13 @@ async function startServer() {
       return;
     }
 
-    if (pin && isStaffPinInUse(pin)) {
-      res.status(409).json({ error: 'This passcode is already assigned to another staff member. Choose a unique passcode.' });
-      return;
-    }
-
     const now = new Date().toISOString();
     const insertRes = db
       .prepare(
         `INSERT INTO users (username, full_name, password_hash, pin_hash, role, department, is_active, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'staff', ?, 1, ?, ?)`
+         VALUES (?, ?, ?, NULL, 'staff', ?, 1, ?, ?)`
       )
-      .run(username, fullName, hashSecret(password), pin ? hashSecret(pin) : null, department, now, now);
+      .run(username, fullName, hashSecret(password), department, now, now);
 
     const newId = Number(insertRes.lastInsertRowid);
     upsertStaffPermissions(newId, requestedPermissions);
@@ -2826,7 +3877,7 @@ async function startServer() {
     res.status(201).json({ staff: newStaff });
   });
 
-  // Staff Control Center: Update Staff Account (Name, Department, Status, Password, Passcode)
+  // Staff Control Center: Update Staff Account (Name, Department, Status, Password)
   app.put('/api/owner/staff/:id', requireOwner, (req: AuthedRequest, res) => {
     const staffId = Number(req.params.id);
     if (!Number.isInteger(staffId) || staffId <= 0) {
@@ -2851,11 +3902,9 @@ async function startServer() {
     const departmentRaw =
       req.body?.department !== undefined ? String(req.body.department).trim().toLowerCase() : String(existing.department || 'car');
     const newPassword = req.body?.password ? String(req.body.password) : '';
-    const clearPin = Boolean(req.body?.clearPin);
-    const newPin = req.body?.pin ? String(req.body.pin).trim() : '';
 
-    if (departmentRaw !== 'car' && departmentRaw !== 'motorcycle') {
-      res.status(400).json({ error: 'Department must be car or motorcycle.' });
+    if (departmentRaw !== 'car' && departmentRaw !== 'motorcycle' && departmentRaw !== 'both') {
+      res.status(400).json({ error: 'Department must be car, motorcycle, or both.' });
       return;
     }
     if (fullName.length < 2) {
@@ -2866,34 +3915,25 @@ async function startServer() {
       res.status(400).json({ error: 'New password must be at least 4 characters.' });
       return;
     }
-    if (newPin && !/^\d{4,8}$/.test(newPin)) {
-      res.status(400).json({ error: 'New passcode must be 4 to 8 digits.' });
-      return;
-    }
-    if (newPin && isStaffPinInUse(newPin, staffId)) {
-      res.status(409).json({ error: 'This passcode is already assigned to another staff member.' });
-      return;
-    }
 
     const passwordHash = newPassword ? hashSecret(newPassword) : String(existing.password_hash);
-    const pinHash = clearPin
-      ? null
-      : newPin
-      ? hashSecret(newPin)
-      : existing.pin_hash
-      ? String(existing.pin_hash)
-      : null;
     const now = new Date().toISOString();
 
     db.prepare(
-      `UPDATE users SET full_name = ?, department = ?, is_active = ?, password_hash = ?, pin_hash = ?, updated_at = ? WHERE id = ?`
-    ).run(fullName, departmentRaw, isActive ? 1 : 0, passwordHash, pinHash, now, staffId);
+      `UPDATE users SET full_name = ?, department = ?, is_active = ?, password_hash = ?, pin_hash = NULL, updated_at = ? WHERE id = ?`
+    ).run(fullName, departmentRaw, isActive ? 1 : 0, passwordHash, now, staffId);
+
+    if (newPassword) {
+      db.prepare('UPDATE department_panels SET password_hash = ?, updated_at = ? WHERE staff_id = ?').run(
+        passwordHash,
+        now,
+        staffId
+      );
+    }
 
     const changes: string[] = [];
     if (Boolean(existing.is_active) !== isActive) changes.push(isActive ? 'activated' : 'deactivated');
     if (departmentRaw !== String(existing.department || 'car')) changes.push(`department=${departmentRaw}`);
-    if (newPin) changes.push('passcode updated');
-    if (clearPin) changes.push('passcode cleared');
     if (newPassword) changes.push('password updated');
     if (fullName !== String(existing.full_name)) changes.push(`renamed to ${fullName}`);
 
@@ -2993,6 +4033,7 @@ async function startServer() {
     try {
       db.exec('BEGIN IMMEDIATE');
       db.prepare('UPDATE users SET is_active = 0, revoked_at = ?, updated_at = ? WHERE id = ?').run(now, now, staffId);
+      db.prepare('UPDATE department_panels SET staff_id = NULL, updated_at = ? WHERE staff_id = ?').run(now, staffId);
       db.prepare('DELETE FROM staff_devices WHERE staff_id = ?').run(staffId);
       upsertStaffPermissions(staffId, { ...EMPTY_STAFF_PERMISSIONS });
       writeAuditLog(
@@ -3125,10 +4166,6 @@ async function startServer() {
 
   // Owner Security Settings (Change Owner Username / Password)
   app.put('/api/owner/security', requireOwner, (req: AuthedRequest, res) => {
-    if (getEnvOwnerConfig()) {
-      res.status(400).json({ error: 'Owner credentials are overridden by environment variables.' });
-      return;
-    }
     const currentPassword = String(req.body?.currentPassword || '');
     const newUsername = String(req.body?.newUsername || '').trim().toLowerCase();
     const newPassword = String(req.body?.newPassword || '');
@@ -3238,6 +4275,7 @@ async function startServer() {
     const staffPermissions = db.prepare('SELECT * FROM staff_permissions ORDER BY staff_id ASC').all();
     const entries = db.prepare('SELECT * FROM parking_entries ORDER BY id ASC').all();
     const counters = db.prepare('SELECT * FROM daily_token_counters ORDER BY token_date ASC').all();
+    const dailyArchives = db.prepare('SELECT * FROM daily_archives ORDER BY archive_date ASC').all();
     const entryModifications = db.prepare('SELECT * FROM entry_modification_history ORDER BY id ASC').all();
     const loginHistory = db.prepare('SELECT * FROM login_history ORDER BY id ASC').all();
     const permissionAudits = db.prepare('SELECT * FROM permission_audit_logs ORDER BY id ASC').all();
@@ -3258,6 +4296,7 @@ async function startServer() {
           users,
           staffPermissions,
           dailyTokenCounters: counters,
+          dailyArchives,
           parkingEntries: entries,
           entryModificationHistory: entryModifications,
           loginHistory,
@@ -3284,28 +4323,27 @@ async function startServer() {
       return;
     }
 
-    const envOwner = getEnvOwnerConfig();
-    if (envOwner && safeEqualText(req.user!.username, envOwner.username.toLowerCase())) {
-      if (!safeEqualText(password, envOwner.password)) {
-        res.status(401).json({ error: 'Incorrect owner password.' });
-        return;
-      }
-    } else {
-      const ownerRow = db.prepare("SELECT password_hash FROM users WHERE id = ? AND role = 'owner'").get(req.user!.id) as
-        | { password_hash?: string }
-        | undefined;
-      if (!ownerRow || !verifySecret(password, ownerRow.password_hash ? String(ownerRow.password_hash) : null)) {
-        res.status(401).json({ error: 'Incorrect owner password.' });
-        return;
-      }
+    const ownerRow = db.prepare("SELECT password_hash FROM users WHERE id = ? AND role = 'owner'").get(req.user!.id) as
+      | { password_hash?: string }
+      | undefined;
+    if (!ownerRow || !verifySecret(password, ownerRow.password_hash ? String(ownerRow.password_hash) : null)) {
+      res.status(401).json({ error: 'Incorrect owner password.' });
+      return;
     }
 
     try {
+      const resetIso = new Date().toISOString();
       db.exec('BEGIN IMMEDIATE');
       const countRow = db.prepare('SELECT COUNT(*) as cnt FROM parking_entries').get() as { cnt: number };
       const deletedCount = Number(countRow.cnt || 0);
 
-      db.exec('DELETE FROM entry_modification_history; DELETE FROM parking_entries; DELETE FROM daily_token_counters;');
+      db.exec(`
+        DELETE FROM entry_modification_history;
+        DELETE FROM parking_entries;
+        DELETE FROM daily_token_counters;
+        DELETE FROM sqlite_sequence WHERE name IN ('parking_entries', 'entry_modification_history');
+      `);
+      db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('data_reset_at', ?)").run(resetIso);
       writeAuditLog(
         req.user!.id,
         req.user!.username,
@@ -3315,10 +4353,11 @@ async function startServer() {
       );
       db.exec('COMMIT');
 
-      broadcastRealtimeEvent('data_cleared', { deletedEntries: deletedCount });
+      broadcastRealtimeEvent('data_cleared', { deletedEntries: deletedCount, resetAt: resetIso });
       res.json({
         ok: true,
         deletedEntries: deletedCount,
+        resetAt: resetIso,
       });
     } catch (err) {
       try {
@@ -3331,28 +4370,277 @@ async function startServer() {
     }
   });
 
+  // =========================================================================
+  // ADMIN-ONLY GOOGLE DRIVE BACKUP & RESTORE ROUTES (Never exposed to Staff)
+  // =========================================================================
+
+  function extractDriveAccessToken(req: Request): string {
+    const headerToken = String(req.headers['x-google-drive-token'] || '').trim();
+    const bodyToken = typeof req.body?.driveAccessToken === 'string' ? req.body.driveAccessToken.trim() : '';
+    return headerToken || bodyToken;
+  }
+
+  app.get('/api/owner/drive/status', requireOwner, (_req, res) => {
+    res.json(getDriveBackupStatusSummary(db));
+  });
+
+  app.post('/api/owner/drive/check', requireOwner, async (req: AuthedRequest, res) => {
+    const token = extractDriveAccessToken(req);
+    if (!token) {
+      res.status(400).json({ error: 'Google Drive authorization token is missing. Please sign in with Google Drive.' });
+      return;
+    }
+    try {
+      const info = await verifyDriveConnection(token, db);
+      setAppMeta('drive_last_error', '');
+      res.json({ ok: true, ...info });
+    } catch (err) {
+      const status = err instanceof DriveApiError ? err.status : 500;
+      const msg = err instanceof Error ? err.message : 'Google Drive connection check failed.';
+      setAppMeta('drive_last_error', msg.slice(0, 300));
+      res.status(status === 401 || status === 403 ? status : 502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/owner/drive/sync', requireOwner, async (req: AuthedRequest, res) => {
+    const token = extractDriveAccessToken(req);
+    if (!token) {
+      res.status(400).json({ error: 'Google Drive authorization token is missing. Connect Google Drive first.' });
+      return;
+    }
+    try {
+      const result = await syncPendingDatesToDrive({
+        accessToken: token,
+        database: db,
+        actorUsername: req.user!.username,
+      });
+      broadcastRealtimeEvent('drive_sync_updated', { count: result.syncedDates.length });
+      res.json({
+        ok: result.failedDates.length === 0,
+        ...result,
+        status: getDriveBackupStatusSummary(db),
+      });
+    } catch (err) {
+      const status = err instanceof DriveApiError ? err.status : 500;
+      const msg = err instanceof Error ? err.message : 'Google Drive sync failed.';
+      setAppMeta('drive_last_error', msg.slice(0, 300));
+      res.status(status === 401 || status === 403 ? status : 502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/owner/drive/backup-now', requireOwner, async (req: AuthedRequest, res) => {
+    const token = extractDriveAccessToken(req);
+    if (!token) {
+      res.status(400).json({ error: 'Google Drive authorization token is missing. Connect Google Drive first.' });
+      return;
+    }
+    const startDate = typeof req.body?.startDate === 'string' ? req.body.startDate.trim() : undefined;
+    const endDate = typeof req.body?.endDate === 'string' ? req.body.endDate.trim() : undefined;
+
+    try {
+      const result = await runManualDriveBackup({
+        accessToken: token,
+        database: db,
+        actorUsername: req.user!.username,
+        startDate,
+        endDate,
+      });
+      writeAuditLog(
+        req.user!.id,
+        req.user!.username,
+        'owner',
+        'GOOGLE_DRIVE_MANUAL_BACKUP',
+        `Backed up ${result.totalRecordsBackedUp} records across ${result.datesBackedUp} date files + ${result.snapshotFileName} to Google Drive (${result.verifiedEmail})`
+      );
+      broadcastRealtimeEvent('drive_sync_updated', { count: result.totalRecordsBackedUp });
+      res.json({
+        ok: true,
+        ...result,
+        status: getDriveBackupStatusSummary(db),
+      });
+    } catch (err) {
+      const status = err instanceof DriveApiError ? err.status : 500;
+      const msg = err instanceof Error ? err.message : 'Google Drive manual backup failed.';
+      setAppMeta('drive_last_error', msg.slice(0, 300));
+      res.status(status === 401 || status === 403 ? status : 502).json({ error: msg });
+    }
+  });
+
+  app.get('/api/owner/drive/files', requireOwner, async (req: AuthedRequest, res) => {
+    const token = extractDriveAccessToken(req);
+    if (!token) {
+      res.status(400).json({ error: 'Google Drive authorization token is missing. Connect Google Drive first.' });
+      return;
+    }
+    try {
+      const files = await listDriveBackupFiles(token, db);
+      res.json({ files });
+    } catch (err) {
+      const status = err instanceof DriveApiError ? err.status : 500;
+      const msg = err instanceof Error ? err.message : 'Failed to list Google Drive backups.';
+      res.status(status === 401 || status === 403 ? status : 502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/owner/drive/restore-preview', requireOwner, async (req: AuthedRequest, res) => {
+    const token = extractDriveAccessToken(req);
+    const fileId = String(req.body?.fileId || '').trim();
+    if (!token || !fileId) {
+      res.status(400).json({ error: 'Google Drive token and fileId are required.' });
+      return;
+    }
+    try {
+      const { preview } = await previewDriveBackupRestore(token, db, fileId);
+      res.json({ preview });
+    } catch (err) {
+      const status = err instanceof DriveApiError ? err.status : 400;
+      const msg = err instanceof Error ? err.message : 'Failed to inspect Google Drive backup file.';
+      res.status(status === 401 || status === 403 || status === 400 ? status : 502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/owner/drive/restore', requireOwner, async (req: AuthedRequest, res) => {
+    const token = extractDriveAccessToken(req);
+    const fileId = String(req.body?.fileId || '').trim();
+    const confirm = req.body?.confirm === true;
+    if (!confirm) {
+      res.status(400).json({ error: 'Explicit administrator confirmation is required before restoring backup data.' });
+      return;
+    }
+    if (!token || !fileId) {
+      res.status(400).json({ error: 'Google Drive token and fileId are required.' });
+      return;
+    }
+    try {
+      const { preview, records } = await previewDriveBackupRestore(token, db, fileId);
+      const outcome = executeRecordsRestore({
+        database: db,
+        records,
+        actorId: req.user!.id,
+        actorUsername: req.user!.username,
+        sourceLabel: 'Google Drive',
+        fileName: preview.fileName,
+        driveFileId: fileId,
+      });
+      writeAuditLog(
+        req.user!.id,
+        req.user!.username,
+        'owner',
+        'RESTORE_FROM_DRIVE',
+        `Restored ${outcome.insertedCount} records from Google Drive file "${preview.fileName}" (${outcome.duplicatesSkipped} duplicates skipped, ${outcome.reconciledCount} token conflicts reconciled)`
+      );
+      broadcastRealtimeEvent('entries_synced', { count: outcome.insertedCount });
+      broadcastRealtimeEvent('drive_sync_updated', { count: outcome.insertedCount });
+      res.json({ ok: true, preview, ...outcome, status: getDriveBackupStatusSummary(db) });
+    } catch (err) {
+      const status = err instanceof DriveApiError ? err.status : 400;
+      const msg = err instanceof Error ? err.message : 'Failed to restore from Google Drive backup.';
+      res.status(status === 401 || status === 403 || status === 400 ? status : 502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/owner/backup/restore-preview', requireOwner, (req: AuthedRequest, res) => {
+    const fileName = String(req.body?.fileName || 'uploaded-backup.json').slice(0, 120);
+    try {
+      const { preview } = previewParsedRestore(db, 'Local JSON Upload', fileName, req.body?.backupData);
+      res.json({ preview });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid backup JSON file.' });
+    }
+  });
+
+  app.post('/api/owner/backup/restore', requireOwner, (req: AuthedRequest, res) => {
+    if (req.body?.confirm !== true) {
+      res.status(400).json({ error: 'Explicit administrator confirmation is required before restoring backup data.' });
+      return;
+    }
+    const fileName = String(req.body?.fileName || 'uploaded-backup.json').slice(0, 120);
+    try {
+      const { preview, records } = previewParsedRestore(db, 'Local JSON Upload', fileName, req.body?.backupData);
+      const outcome = executeRecordsRestore({
+        database: db,
+        records,
+        actorId: req.user!.id,
+        actorUsername: req.user!.username,
+        sourceLabel: 'Local JSON Upload',
+        fileName,
+      });
+      writeAuditLog(
+        req.user!.id,
+        req.user!.username,
+        'owner',
+        'RESTORE_FROM_JSON',
+        `Restored ${outcome.insertedCount} records from "${fileName}" (${outcome.duplicatesSkipped} duplicates skipped, ${outcome.reconciledCount} reconciled)`
+      );
+      broadcastRealtimeEvent('entries_synced', { count: outcome.insertedCount });
+      broadcastRealtimeEvent('drive_sync_updated', { count: outcome.insertedCount });
+      res.json({ ok: true, preview, ...outcome, status: getDriveBackupStatusSummary(db) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to restore JSON backup.' });
+    }
+  });
+
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
+  const httpServer = http.createServer(app);
+
   // Vite / Static Frontend Serving
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: hmrDisabled ? false : { server: httpServer },
+        ws: hmrDisabled ? false : { server: httpServer },
+      },
+      plugins: hmrDisabled
+        ? [
+            {
+              name: 'disable-vite-client-hmr-ws',
+              enforce: 'post',
+              transform(code: string, id: string) {
+                const cleanId = id.split('?')[0].replace(/\\/g, '/');
+                if (cleanId.endsWith('/vite/dist/client/client.mjs')) {
+                  return {
+                    code: code.replace(
+                      'transport.connect(createHMRHandler(handleMessage));',
+                      '/* HMR WebSocket disabled when DISABLE_HMR=true */'
+                    ),
+                    map: null,
+                  };
+                }
+                return null;
+              },
+            },
+          ]
+        : [],
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        maxAge: '1y',
+        immutable: true,
+        setHeaders(res, filePath) {
+          if (filePath.endsWith('index.html') || filePath.endsWith('sw.js') || filePath.endsWith('manifest.webmanifest')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
 
   const PORT = 3000;
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Sheikh Yaseen Tower Parking Management server listening on http://0.0.0.0:${PORT}`);
   });
 }

@@ -3,17 +3,24 @@ import {
   Bike,
   Building2,
   Car,
-  KeyRound,
+  Eye,
+  EyeOff,
   Lock,
   ShieldCheck,
   User,
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import type { AuthUser, ParkingSettings, StaffDepartment } from '../types/parking';
+import type {
+  AuthUser,
+  DepartmentPanelStatus,
+  ParkingSettings,
+  VehicleType,
+} from '../types/parking';
 import { EMPTY_STAFF_PERMISSIONS } from '../types/parking';
 import {
   fetchBootstrapStatus,
+  fetchPublicPanelStatus,
   loginOwner,
   loginStaff,
   setAuthToken,
@@ -25,6 +32,7 @@ import {
   verifyOfflineStaffSecret,
 } from '../services/offlineStore';
 import { formatPkr, formatServiceTimings } from '../utils/pktTime';
+import { useFirebaseSync } from '../services/firebaseSync';
 import { PktClock } from './PktClock';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -37,27 +45,28 @@ interface AuthPortalProps {
 type PanelSelection = 'car' | 'motorcycle' | 'owner';
 
 export const AuthPortal: React.FC<AuthPortalProps> = ({ settings, isOnline, onAuthenticated }) => {
+  const { cloudStatus } = useFirebaseSync();
   const [needsSetup, setNeedsSetup] = useState(false);
   const [checkingSetup, setCheckingSetup] = useState(true);
   const [mobilePanel, setMobilePanel] = useState<PanelSelection>('car');
+  const [panelStatus, setPanelStatus] = useState<{
+    car: DepartmentPanelStatus | null;
+    motorcycle: DepartmentPanelStatus | null;
+  }>({ car: null, motorcycle: null });
 
-  // Panel 1: Car Management Login State
-  const [carMode, setCarMode] = useState<'password' | 'passcode'>('password');
-  const [carUsername, setCarUsername] = useState('');
+  // Panel 1: Car Management Login State (Password-Only)
   const [carPassword, setCarPassword] = useState('');
-  const [carPasscode, setCarPasscode] = useState('');
+  const [showCarPassword, setShowCarPassword] = useState(false);
   const [carError, setCarError] = useState('');
   const [carLoading, setCarLoading] = useState(false);
 
-  // Panel 2: Motorcycle Management Login State
-  const [motoMode, setMotoMode] = useState<'password' | 'passcode'>('password');
-  const [motoUsername, setMotoUsername] = useState('');
+  // Panel 2: Motorcycle Management Login State (Password-Only)
   const [motoPassword, setMotoPassword] = useState('');
-  const [motoPasscode, setMotoPasscode] = useState('');
+  const [showMotoPassword, setShowMotoPassword] = useState(false);
   const [motoError, setMotoError] = useState('');
   const [motoLoading, setMotoLoading] = useState(false);
 
-  // Panel 3: Owner / Admin Login State
+  // Panel 3: Owner / Admin Login State (Unchanged)
   const [ownerUsername, setOwnerUsername] = useState('');
   const [ownerPassword, setOwnerPassword] = useState('');
   const [ownerError, setOwnerError] = useState('');
@@ -67,11 +76,10 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ settings, isOnline, onAu
   const [setupOwnerUser, setSetupOwnerUser] = useState('owner');
   const [setupOwnerName, setSetupOwnerName] = useState('Sheikh Yaseen Tower Owner');
   const [setupOwnerPass, setSetupOwnerPass] = useState('');
-  const [setupStaffUser, setSetupStaffUser] = useState('carstaff1');
-  const [setupStaffName, setSetupStaffName] = useState('Car Gate Staff');
-  const [setupStaffDept, setSetupStaffDept] = useState<StaffDepartment>('car');
-  const [setupStaffPass, setSetupStaffPass] = useState('');
-  const [setupStaffPin, setSetupStaffPin] = useState('');
+  const [setupCarPass, setSetupCarPass] = useState('');
+  const [showSetupCarPass, setShowSetupCarPass] = useState(false);
+  const [setupMotoPass, setSetupMotoPass] = useState('');
+  const [showSetupMotoPass, setShowSetupMotoPass] = useState(false);
   const [setupCarRate, setSetupCarRate] = useState('100');
   const [setupMotoRate, setSetupMotoRate] = useState('50');
   const [setupError, setSetupError] = useState('');
@@ -88,8 +96,15 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ settings, isOnline, onAu
         return;
       }
       try {
-        const res = await fetchBootstrapStatus();
-        if (active) setNeedsSetup(res.needsInitialSetup);
+        const [bootRes, statusRes] = await Promise.all([
+          fetchBootstrapStatus(),
+          fetchPublicPanelStatus().catch(() => null),
+        ]);
+        if (!active) return;
+        setNeedsSetup(bootRes.needsInitialSetup);
+        if (statusRes) {
+          setPanelStatus({ car: statusRes.car, motorcycle: statusRes.motorcycle });
+        }
       } catch {
         if (active) setNeedsSetup(false);
       } finally {
@@ -111,11 +126,8 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ settings, isOnline, onAu
         ownerUsername: setupOwnerUser,
         ownerFullName: setupOwnerName,
         ownerPassword: setupOwnerPass,
-        staffUsername: setupStaffUser,
-        staffFullName: setupStaffName,
-        staffPassword: setupStaffPass,
-        staffPin: setupStaffPin || undefined,
-        staffDepartment: setupStaffDept,
+        carPanelPassword: setupCarPass,
+        motorcyclePanelPassword: setupMotoPass,
         carRate: Number(setupCarRate),
         motorcycleRate: Number(setupMotoRate),
       });
@@ -130,41 +142,30 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ settings, isOnline, onAu
 
   const handleDepartmentStaffLogin = async (
     e: React.FormEvent,
-    department: StaffDepartment
+    department: VehicleType
   ) => {
     e.preventDefault();
     const isCar = department === 'car';
-    const mode = isCar ? carMode : motoMode;
-    const username = (isCar ? carUsername : motoUsername).trim();
     const password = isCar ? carPassword : motoPassword;
-    const passcode = (isCar ? carPasscode : motoPasscode).trim();
     const setError = isCar ? setCarError : setMotoError;
     const setLoading = isCar ? setCarLoading : setMotoLoading;
-    const deptTitle = isCar ? 'Car Management' : 'Motorcycle Management';
+    const deptTitle = isCar ? 'Car Parking Panel' : 'Motorcycle Parking Panel';
 
     setError('');
-    if (mode === 'password') {
-      if (!username || !password) {
-        setError(`Enter your ${deptTitle} username and password.`);
-        return;
-      }
-    } else if (!passcode) {
-      setError('Enter your numeric gate passcode.');
+    if (!password) {
+      setError(`Enter your ${deptTitle} password.`);
       return;
     }
 
     setLoading(true);
     try {
       const deviceId = await getOrCreateDeviceId();
-      const offlineSecret = mode === 'password' ? password : passcode;
 
       if (isOnline) {
         try {
           const res = await loginStaff({
             department,
-            username,
-            password: mode === 'password' ? password : undefined,
-            passcode: mode === 'passcode' ? passcode : undefined,
+            password,
             deviceId,
           });
           setAuthToken(res.token);
@@ -174,7 +175,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ settings, isOnline, onAu
             fullName: res.user.fullName,
             department,
             permissions: res.user.permissions,
-            secretForOffline: offlineSecret,
+            secretForOffline: password,
             deviceId,
             deviceSyncToken: res.deviceSyncToken,
           });
@@ -182,17 +183,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ settings, isOnline, onAu
           return;
         } catch (err) {
           if (err instanceof TypeError) {
-            const offlineRes = await verifyOfflineStaffSecret(
-              offlineSecret,
-              username || undefined,
-              department
-            );
+            const offlineRes = await verifyOfflineStaffSecret(password, department);
             if (offlineRes.departmentMismatch) {
-              const assigned =
-                offlineRes.departmentMismatch === 'car'
-                  ? 'Car Management'
-                  : 'Motorcycle Management';
-              setError(`Access denied: Account belongs to ${assigned}. Use the ${assigned} panel.`);
+              setError(`Incorrect password for ${deptTitle}. Please try again.`);
               return;
             }
             if (offlineRes.profile) {
@@ -215,22 +208,14 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ settings, isOnline, onAu
           throw err;
         }
       } else {
-        const offlineRes = await verifyOfflineStaffSecret(
-          offlineSecret,
-          username || undefined,
-          department
-        );
+        const offlineRes = await verifyOfflineStaffSecret(password, department);
         if (offlineRes.departmentMismatch) {
-          const assigned =
-            offlineRes.departmentMismatch === 'car'
-              ? 'Car Management'
-              : 'Motorcycle Management';
-          setError(`Access denied: Account belongs to ${assigned}.`);
+          setError(`Incorrect password for ${deptTitle}. Please try again.`);
           return;
         }
         if (!offlineRes.profile) {
           setError(
-            `Credentials not cached for offline ${deptTitle} on this workstation. Sign in once online.`
+            `Incorrect password or ${deptTitle} has not been signed in online yet on this device.`
           );
           return;
         }
@@ -249,7 +234,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ settings, isOnline, onAu
         );
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : `Unable to sign into ${deptTitle}.`);
+      setError(err instanceof Error ? err.message : `Incorrect password for ${deptTitle}.`);
     } finally {
       setLoading(false);
     }
@@ -275,19 +260,18 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ settings, isOnline, onAu
     }
   };
 
-  const renderStaffDepartmentCard = (department: StaffDepartment) => {
+  const renderStaffDepartmentCard = (department: VehicleType) => {
     const isCar = department === 'car';
-    const mode = isCar ? carMode : motoMode;
-    const setMode = isCar ? setCarMode : setMotoMode;
-    const username = isCar ? carUsername : motoUsername;
-    const setUsername = isCar ? setCarUsername : setMotoUsername;
     const password = isCar ? carPassword : motoPassword;
     const setPassword = isCar ? setCarPassword : setMotoPassword;
-    const passcode = isCar ? carPasscode : motoPasscode;
-    const setPasscode = isCar ? setCarPasscode : setMotoPasscode;
+    const showPassword = isCar ? showCarPassword : showMotoPassword;
+    const setShowPassword = isCar ? setShowCarPassword : setShowMotoPassword;
     const error = isCar ? carError : motoError;
     const setError = isCar ? setCarError : setMotoError;
     const loading = isCar ? carLoading : motoLoading;
+    const deptStatus = isCar ? panelStatus.car : panelStatus.motorcycle;
+    const isPanelDisabled = isOnline && deptStatus !== null && !deptStatus.isEnabled;
+    const isPasswordMissing = isOnline && deptStatus !== null && deptStatus.isEnabled && !deptStatus.hasPassword;
 
     const accentBorder = isCar ? 'border-t-4 border-t-[#0B192C]' : 'border-t-4 border-t-[#C89B3C]';
     const iconBox = isCar
@@ -300,7 +284,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ settings, isOnline, onAu
 
     return (
       <section
-        aria-label={isCar ? 'Car Management Login Panel' : 'Motorcycle Management Login Panel'}
+        aria-label={isCar ? 'Car Parking Staff Login Panel' : 'Motorcycle Parking Staff Login Panel'}
         className={`${visibleOnMobile} flex-col bg-white border border-slate-200 ${accentBorder} rounded-xl p-6 justify-between`}
       >
         <div>
@@ -314,7 +298,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ settings, isOnline, onAu
                   {isCar ? 'Panel 1 · Car Staff' : 'Panel 2 · Bike Staff'}
                 </div>
                 <h2 className="text-lg font-bold text-[#0B192C]">
-                  {isCar ? 'Car Management' : 'Motorcycle Management'}
+                  {isCar ? 'CAR PARKING' : 'MOTORCYCLE PARKING'}
                 </h2>
               </div>
             </div>
@@ -325,37 +309,22 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ settings, isOnline, onAu
 
           <p className="text-xs text-slate-500 mt-3 leading-relaxed">
             {isCar
-              ? 'Dedicated portal for car parking staff. Restricted strictly to car entries and Owner-permitted tools.'
-              : 'Dedicated portal for motorcycle staff. Restricted strictly to motorcycle entries and Owner-permitted tools.'}
+              ? 'Dedicated portal for car parking staff. Enter your Car Panel password to begin.'
+              : 'Dedicated portal for motorcycle parking staff. Enter your Motorcycle Panel password to begin.'}
           </p>
 
-          {/* Sign-In Credential Mode Switcher */}
-          <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg mt-4">
-            <button
-              type="button"
-              onClick={() => {
-                setMode('password');
-                setError('');
-              }}
-              className={`py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
-                mode === 'password' ? 'bg-white text-[#0B192C]' : 'text-slate-600 hover:text-[#0B192C]'
-              }`}
-            >
-              Username &amp; Password
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMode('passcode');
-                setError('');
-              }}
-              className={`py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
-                mode === 'passcode' ? 'bg-white text-[#0B192C]' : 'text-slate-600 hover:text-[#0B192C]'
-              }`}
-            >
-              Gate Passcode
-            </button>
-          </div>
+          {isPanelDisabled && (
+            <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs font-medium text-amber-800">
+              Access to the {isCar ? 'Car Parking Panel' : 'Motorcycle Parking Panel'} is currently disabled by the Admin.
+            </div>
+          )}
+
+          {isPasswordMissing && (
+            <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs font-medium text-amber-800">
+              Password has not been set yet. Ask the Admin to set the{' '}
+              {isCar ? 'Car Parking' : 'Motorcycle Parking'} password.
+            </div>
+          )}
 
           {error && (
             <div className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-xs font-medium text-red-700">
@@ -363,87 +332,59 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ settings, isOnline, onAu
             </div>
           )}
 
-          <form onSubmit={(e) => void handleDepartmentStaffLogin(e, department)} className="mt-4 space-y-3.5">
+          <form onSubmit={(e) => void handleDepartmentStaffLogin(e, department)} className="mt-5 space-y-4">
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">
-                {mode === 'password' ? 'Staff Username' : 'Staff Username (optional)'}
+              <label
+                htmlFor={`${department}-panel-password`}
+                className="block text-xs font-medium text-slate-600 mb-1.5"
+              >
+                {isCar ? 'Car Panel Password' : 'Motorcycle Panel Password'}
               </label>
               <div className="relative">
-                <User className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
-                  type="text"
-                  required={mode === 'password'}
-                  autoComplete="username"
-                  value={username}
+                  id={`${department}-panel-password`}
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  disabled={isPanelDisabled}
+                  autoComplete="current-password"
+                  value={password}
                   onChange={(e) => {
-                    setUsername(e.target.value);
+                    setPassword(e.target.value);
                     if (error) setError('');
                   }}
-                  placeholder={isCar ? 'e.g. carstaff1' : 'e.g. bikestaff1'}
-                  className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2.5 text-sm focus:outline-none focus:border-[#0B192C]"
+                  placeholder={isCar ? 'Enter Car Parking password' : 'Enter Motorcycle Parking password'}
+                  className="w-full rounded-lg border border-slate-300 pl-9 pr-10 py-2.5 text-sm focus:outline-none focus:border-[#0B192C] disabled:bg-slate-100 disabled:text-slate-400"
                 />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  title={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-[#0B192C] cursor-pointer"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
               </div>
             </div>
 
-            {mode === 'password' ? (
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Password</label>
-                <div className="relative">
-                  <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="password"
-                    required
-                    autoComplete="current-password"
-                    value={password}
-                    onChange={(e) => {
-                      setPassword(e.target.value);
-                      if (error) setError('');
-                    }}
-                    placeholder="Enter staff password"
-                    className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2.5 text-sm focus:outline-none focus:border-[#0B192C]"
-                  />
-                </div>
-              </div>
-            ) : (
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Numeric Gate Passcode (4–8 digits)
-                </label>
-                <div className="relative">
-                  <KeyRound className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="password"
-                    inputMode="numeric"
-                    required
-                    value={passcode}
-                    onChange={(e) => {
-                      setPasscode(e.target.value.replace(/\D/g, '').slice(0, 8));
-                      if (error) setError('');
-                    }}
-                    placeholder="Enter 4–8 digit PIN"
-                    className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2.5 text-sm font-mono tracking-[0.25em] focus:outline-none focus:border-[#0B192C]"
-                  />
-                </div>
-              </div>
-            )}
-
             <button
               type="submit"
-              disabled={loading}
+              disabled={loading || isPanelDisabled}
               className={`w-full rounded-lg py-2.5 text-sm font-semibold transition-colors disabled:opacity-50 cursor-pointer ${submitBtn}`}
             >
               {loading
-                ? 'Verifying Access...'
+                ? 'Verifying Password...'
                 : isCar
-                ? 'Sign In to Car Panel'
-                : 'Sign In to Motorcycle Panel'}
+                ? 'Login to Car Panel'
+                : 'Login to Motorcycle Panel'}
             </button>
           </form>
         </div>
 
         <div className="mt-5 pt-3 border-t border-slate-100 text-[11px] text-slate-400 flex items-center justify-between">
           <span>{isCar ? 'Car Entries Only' : 'Motorcycle Entries Only'}</span>
-          <span>Permissions Managed by Owner</span>
+          <span>Password-Only Access</span>
         </div>
       </section>
     );
@@ -473,14 +414,18 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ settings, isOnline, onAu
               <PktClock showSuffix />
             </div>
             <div
-              className={`inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-md border ${
-                isOnline
+              className={`inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-md border ${
+                cloudStatus === 'ONLINE'
                   ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                  : cloudStatus === 'SYNCHRONIZING'
+                  ? 'border-sky-400/30 bg-sky-500/10 text-sky-200'
+                  : cloudStatus === 'SYNC ERROR'
+                  ? 'border-red-400/40 bg-red-500/15 text-red-200'
                   : 'border-amber-500/40 bg-amber-500/15 text-amber-300'
               }`}
             >
               {isOnline ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
-              <span>{isOnline ? 'Online' : 'Offline Mode'}</span>
+              <span>{cloudStatus}</span>
             </div>
             <PWAInstallButton variant="dark" />
           </div>
@@ -503,7 +448,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ settings, isOnline, onAu
                 Initialize Sheikh Yaseen Tower Parking
               </h1>
               <p className="text-sm text-slate-600 mt-1">
-                Create your private Owner login, first department Staff account, and initial PKR entry rates.
+                Create your Admin / Owner login, independent Car &amp; Motorcycle panel passwords, and PKR entry rates.
               </p>
             </div>
 
@@ -552,61 +497,57 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ settings, isOnline, onAu
                 </div>
 
                 <div className="space-y-3">
-                  <h2 className="text-sm font-bold text-[#0B192C]">Initial Gate Staff Account</h2>
+                  <h2 className="text-sm font-bold text-[#0B192C]">Department Staff Panel Passwords</h2>
+                  <p className="text-xs text-slate-500">
+                    Car and Motorcycle staff sign in using their department password only.
+                  </p>
                   <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">Department</label>
-                    <select
-                      value={setupStaffDept}
-                      onChange={(e) => setSetupStaffDept(e.target.value as StaffDepartment)}
-                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:outline-none focus:border-[#0B192C]"
-                    >
-                      <option value="car">Car Management Department</option>
-                      <option value="motorcycle">Motorcycle Management Department</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">Staff Username</label>
-                    <input
-                      type="text"
-                      required
-                      value={setupStaffUser}
-                      onChange={(e) => setSetupStaffUser(e.target.value)}
-                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:border-[#0B192C]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">Staff Full Name</label>
-                    <input
-                      type="text"
-                      required
-                      value={setupStaffName}
-                      onChange={(e) => setSetupStaffName(e.target.value)}
-                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:border-[#0B192C]"
-                    />
-                  </div>
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-medium text-slate-600 mb-1">Staff Password</label>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">
+                      Car Parking Panel Password (min 4 chars)
+                    </label>
+                    <div className="relative">
                       <input
-                        type="password"
+                        type={showSetupCarPass ? 'text' : 'password'}
                         required
                         minLength={4}
-                        value={setupStaffPass}
-                        onChange={(e) => setSetupStaffPass(e.target.value)}
-                        placeholder="Min 4 chars"
-                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:border-[#0B192C]"
+                        value={setupCarPass}
+                        onChange={(e) => setSetupCarPass(e.target.value)}
+                        placeholder="Set Car panel password"
+                        className="w-full rounded-lg border border-slate-300 pl-3 pr-9 py-2 text-sm focus:outline-none focus:border-[#0B192C]"
                       />
+                      <button
+                        type="button"
+                        onClick={() => setShowSetupCarPass((v) => !v)}
+                        aria-label={showSetupCarPass ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-[#0B192C] cursor-pointer"
+                      >
+                        {showSetupCarPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
                     </div>
-                    <div>
-                      <label className="block text-xs font-medium text-slate-600 mb-1">Optional PIN</label>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">
+                      Motorcycle Parking Panel Password (min 4 chars)
+                    </label>
+                    <div className="relative">
                       <input
-                        type="password"
-                        inputMode="numeric"
-                        value={setupStaffPin}
-                        onChange={(e) => setSetupStaffPin(e.target.value.replace(/\D/g, '').slice(0, 8))}
-                        placeholder="4–8 digits"
-                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:border-[#0B192C]"
+                        type={showSetupMotoPass ? 'text' : 'password'}
+                        required
+                        minLength={4}
+                        value={setupMotoPass}
+                        onChange={(e) => setSetupMotoPass(e.target.value)}
+                        placeholder="Set Motorcycle panel password"
+                        className="w-full rounded-lg border border-slate-300 pl-3 pr-9 py-2 text-sm focus:outline-none focus:border-[#0B192C]"
                       />
+                      <button
+                        type="button"
+                        onClick={() => setShowSetupMotoPass((v) => !v)}
+                        aria-label={showSetupMotoPass ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-[#0B192C] cursor-pointer"
+                      >
+                        {showSetupMotoPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -658,64 +599,64 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ settings, isOnline, onAu
                   Select Your Department Login Panel
                 </h1>
                 <p className="text-sm text-slate-600 mt-1">
-                  Car staff, Motorcycle staff, and Admin / Owner authenticate through separate, strictly isolated portals.
+                  Car staff and Motorcycle staff sign in with their panel password only. Admin / Owner retains full control.
                 </p>
               </div>
 
               {/* Compact Mobile Panel Switcher */}
               <div className="grid grid-cols-3 gap-1 p-1 bg-slate-200/70 rounded-lg lg:hidden">
-                {(
-                  [
-                    { id: 'car', label: 'Car Panel' },
-                    { id: 'motorcycle', label: 'Bike Panel' },
-                    { id: 'owner', label: 'Admin' },
-                  ] as const
-                ).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setMobilePanel(item.id)}
-                    className={`py-2 px-2 text-xs font-bold rounded-md transition-colors cursor-pointer ${
-                      mobilePanel === item.id
-                        ? 'bg-[#0B192C] text-white'
-                        : 'text-slate-700 hover:text-[#0B192C]'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Three Clearly Separated Authentication Panels */}
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-stretch">
-              {renderStaffDepartmentCard('car')}
-              {renderStaffDepartmentCard('motorcycle')}
-
-              {/* Panel 3: Admin / Owner */}
-              <section
-                aria-label="Admin and Owner Login Panel"
-                className={`${
-                  mobilePanel === 'owner' ? 'flex' : 'hidden lg:flex'
-                } flex-col bg-[#0B192C] text-white border border-[#C89B3C]/40 border-t-4 border-t-[#E8C56E] rounded-xl p-6 justify-between`}
-              >
-                <div>
-                  <div className="flex items-start justify-between gap-3 pb-4 border-b border-white/10">
-                    <div className="flex items-center gap-3">
-                      <div className="w-10 h-10 rounded-lg bg-[#C89B3C]/20 border border-[#C89B3C]/50 flex items-center justify-center shrink-0">
-                        <ShieldCheck className="w-5 h-5 text-[#E8C56E]" />
-                      </div>
-                      <div>
-                        <div className="text-[11px] font-bold uppercase tracking-wider text-[#E8C56E]">
-                          Panel 3 · Full System Control
-                        </div>
-                        <h2 className="text-lg font-bold text-white">Admin / Owner</h2>
-                      </div>
-                    </div>
+                    {(
+                      [
+                        { id: 'car', label: 'CAR PARKING' },
+                        { id: 'motorcycle', label: 'MOTORCYCLE' },
+                        { id: 'owner', label: 'ADMIN PANEL' },
+                      ] as const
+                    ).map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => setMobilePanel(item.id)}
+                        className={`py-2 px-2 text-xs font-bold rounded-md transition-colors cursor-pointer ${
+                          mobilePanel === item.id
+                            ? 'bg-[#0B192C] text-white'
+                            : 'text-slate-700 hover:text-[#0B192C]'
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
                   </div>
+                </div>
+
+                {/* Three Clearly Separated Authentication Panels */}
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-stretch">
+                  {renderStaffDepartmentCard('car')}
+                  {renderStaffDepartmentCard('motorcycle')}
+
+                  {/* Panel 3: Admin / Owner (Unchanged) */}
+                  <section
+                    aria-label="Admin and Owner Login Panel"
+                    className={`${
+                      mobilePanel === 'owner' ? 'flex' : 'hidden lg:flex'
+                    } flex-col bg-[#0B192C] text-white border border-[#C89B3C]/40 border-t-4 border-t-[#E8C56E] rounded-xl p-6 justify-between`}
+                  >
+                    <div>
+                      <div className="flex items-start justify-between gap-3 pb-4 border-b border-white/10">
+                        <div className="flex items-center gap-3">
+                          <div className="w-10 h-10 rounded-lg bg-[#C89B3C]/20 border border-[#C89B3C]/50 flex items-center justify-center shrink-0">
+                            <ShieldCheck className="w-5 h-5 text-[#E8C56E]" />
+                          </div>
+                          <div>
+                            <div className="text-[11px] font-bold uppercase tracking-wider text-[#E8C56E]">
+                              Panel 3 · Full System Control
+                            </div>
+                            <h2 className="text-lg font-bold text-white">ADMIN PANEL</h2>
+                          </div>
+                        </div>
+                      </div>
 
                   <p className="text-xs text-slate-300 mt-3 leading-relaxed">
-                    Full administrative control over Car &amp; Motorcycle departments, staff permissions, audit trails, pricing, and backups.
+                    Full administrative control over Car &amp; Motorcycle departments, staff panel passwords, permissions, pricing, and backups.
                   </p>
 
                   {ownerError && (

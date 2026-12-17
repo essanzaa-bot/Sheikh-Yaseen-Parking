@@ -1,0 +1,49 @@
+{
+  "backedUpAt": "2026-12-13T12:01:35.990Z",
+  "settings": [
+    {
+      "id": 1,
+      "business_name": "SHEIKH YASEEN TOWER",
+      "car_rate": 100,
+      "motorcycle_rate": 50,
+      "service_start_time": "07:00",
+      "service_end_time": "22:00",
+      "is_24_7": 1,
+      "currency": "PKR",
+      "timezone": "Asia/Karachi",
+      "printer_paper_width": "80mm",
+      "printer_mode": "browser_auto",
+      "qz_printer_name": "POS-80",
+      "updated_at": "2026-12-11T13:23:04.792Z",
+      "receipt_header": "PARKING RECEIPT",
+      "receipt_footer": "Thankyou For parking",
+      "receipt_show_charges": 1,
+      "car_token_start": 1,
+      "motorcycle_token_start": 1,
+      "car_token_prefix": "C",
+      "motorcycle_token_prefix": "M",
+      "token_reset_daily": 1
+    }
+  ],
+  "users": [],
+  "departmentPanels": [
+    {
+      "department": "car",
+      "is_enabled": 1,
+      "staff_id": null,
+      "updated_at": "2026-12-12T12:05:59.066Z"
+    },
+    {
+      "department": "motorcycle",
+      "is_enabled": 1,
+      "staff_id": null,
+      "updated_at": "2026-12-12T12:05:59.054Z"
+    }
+  ],
+  "dailyTokenCounters": [],
+  "parkingEntries": [],
+  "entryModificationHistory": [],
+  "auditLogs": [],
+  "loginHistory": [],
+  "permissionAuditLogs": []
+}

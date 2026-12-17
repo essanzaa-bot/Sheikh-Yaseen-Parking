@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Edit3, Plus, ShieldAlert, UserCheck, UserX, X } from 'lucide-react';
-import type { AuthUser, StaffAccount } from '../../types/parking';
+import type { AuthUser, StaffAccount, StaffDepartment } from '../../types/parking';
 import { createStaffTeamMember, fetchStaffTeam, updateStaffTeamMember } from '../../services/api';
 import { subscribeRealtimeEvents } from '../../services/realtime';
 import { formatPktDate, formatPktShortTime } from '../../utils/pktTime';
@@ -10,6 +10,7 @@ interface StaffTeamViewProps {
 }
 
 export const StaffTeamView: React.FC<StaffTeamViewProps> = ({ user }) => {
+  const isBoth = user.department === 'both';
   const [team, setTeam] = useState<StaffAccount[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -18,17 +19,16 @@ export const StaffTeamView: React.FC<StaffTeamViewProps> = ({ user }) => {
   const [fullName, setFullName] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [pin, setPin] = useState('');
+  const [department, setDepartment] = useState<StaffDepartment>(isBoth ? 'car' : user.department || 'car');
   const [creating, setCreating] = useState(false);
 
   // Edit Other Staff Modal
   const [editing, setEditing] = useState<StaffAccount | null>(null);
   const [editName, setEditName] = useState('');
   const [editPassword, setEditPassword] = useState('');
-  const [editPin, setEditPin] = useState('');
   const [editSaving, setEditSaving] = useState(false);
 
-  const deptLabel = user.department === 'motorcycle' ? 'Motorcycle' : 'Car';
+  const deptLabel = isBoth ? 'All Vehicles' : user.department === 'motorcycle' ? 'Motorcycle' : 'Car';
 
   const loadTeam = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -66,12 +66,11 @@ export const StaffTeamView: React.FC<StaffTeamViewProps> = ({ user }) => {
         username,
         fullName,
         password,
-        pin: pin || undefined,
+        ...(isBoth ? { department } : {}),
       });
       setFullName('');
       setUsername('');
       setPassword('');
-      setPin('');
       await loadTeam(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create staff member.');
@@ -100,7 +99,6 @@ export const StaffTeamView: React.FC<StaffTeamViewProps> = ({ user }) => {
       await updateStaffTeamMember(editing.id, {
         fullName: editName,
         password: editPassword || undefined,
-        pin: editPin || undefined,
       });
       setEditing(null);
       await loadTeam(true);
@@ -141,7 +139,7 @@ export const StaffTeamView: React.FC<StaffTeamViewProps> = ({ user }) => {
           <Plus className="w-4 h-4 text-[#B5892E]" />
           <h2 className="text-base font-bold text-[#0B192C]">Add {deptLabel} Staff Account</h2>
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className={`grid grid-cols-1 ${isBoth ? 'sm:grid-cols-4' : 'sm:grid-cols-3'} gap-4`}>
           <div>
             <label className="block text-xs font-medium text-slate-600 mb-1">Full Name</label>
             <input
@@ -154,7 +152,7 @@ export const StaffTeamView: React.FC<StaffTeamViewProps> = ({ user }) => {
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Username</label>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Account ID</label>
             <input
               type="text"
               required
@@ -176,17 +174,20 @@ export const StaffTeamView: React.FC<StaffTeamViewProps> = ({ user }) => {
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:border-[#0B192C]"
             />
           </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Gate Passcode (optional 4–8 digits)</label>
-            <input
-              type="password"
-              inputMode="numeric"
-              value={pin}
-              onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 8))}
-              placeholder="Optional PIN"
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:border-[#0B192C]"
-            />
-          </div>
+          {isBoth && (
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Department</label>
+              <select
+                value={department}
+                onChange={(e) => setDepartment(e.target.value as StaffDepartment)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:border-[#0B192C]"
+              >
+                <option value="car">Car</option>
+                <option value="motorcycle">Motorcycle</option>
+                <option value="both">Both</option>
+              </select>
+            </div>
+          )}
         </div>
         <button
           type="submit"
@@ -264,7 +265,6 @@ export const StaffTeamView: React.FC<StaffTeamViewProps> = ({ user }) => {
                                 setEditing(m);
                                 setEditName(m.fullName);
                                 setEditPassword('');
-                                setEditPin('');
                               }}
                               className="inline-flex items-center gap-1 rounded border border-slate-200 px-2.5 py-1 text-xs font-medium text-[#0B192C] hover:bg-slate-100 cursor-pointer"
                             >
@@ -330,19 +330,6 @@ export const StaffTeamView: React.FC<StaffTeamViewProps> = ({ user }) => {
                   onChange={(e) => setEditPassword(e.target.value)}
                   placeholder="Min 4 chars"
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:border-[#0B192C]"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">
-                  New Gate Passcode (leave blank to keep current)
-                </label>
-                <input
-                  type="password"
-                  inputMode="numeric"
-                  value={editPin}
-                  onChange={(e) => setEditPin(e.target.value.replace(/\D/g, '').slice(0, 8))}
-                  placeholder="4–8 digits"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:border-[#0B192C]"
                 />
               </div>
               <div className="flex justify-end gap-2 pt-2">

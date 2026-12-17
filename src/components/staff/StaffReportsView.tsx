@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -9,11 +9,12 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Download, FileSpreadsheet } from 'lucide-react';
-import writeXlsxFile from 'write-excel-file/browser';
-import type { AuthUser } from '../../types/parking';
+import { Download, FileSpreadsheet, Printer } from 'lucide-react';
+import type { AuthUser, VehicleType } from '../../types/parking';
 import { fetchStaffExportRecords, fetchStaffReports } from '../../services/api';
-import { subscribeRealtimeEvents } from '../../services/realtime';
+import { useFirebaseSync } from '../../services/firebaseSync';
+import { escapeReportHtml, printA4ReportHtml } from '../../services/printerService';
+import { isRealtimeConnected, subscribeRealtimeEvents } from '../../services/realtime';
 import { formatPkr, formatPktDate, formatPktShortTime, getPktDateStr } from '../../utils/pktTime';
 
 type ReportRange = 'daily' | 'weekly' | 'monthly' | 'annual';
@@ -23,6 +24,20 @@ interface StaffReportsViewProps {
 }
 
 export const StaffReportsView: React.FC<StaffReportsViewProps> = ({ user }) => {
+  const { cloudEntries } = useFirebaseSync();
+  const cloudEntriesSig = useMemo(
+    () =>
+      cloudEntries
+        .map(
+          (e) =>
+            `${e.clientEntryId}:${e.vehicleRegistration}:${e.vehicleType}:${e.parkingAmount}:${Boolean(
+              e.isDeleted
+            )}:${Number(e.editCount || 0)}`
+        )
+        .join('|'),
+    [cloudEntries]
+  );
+  const prevCloudSigRef = useRef(cloudEntriesSig);
   const allowedRanges = useMemo<Array<{ id: ReportRange; label: string }>>(() => {
     const list: Array<{ id: ReportRange; label: string }> = [];
     if (user.permissions.viewDailyReports) list.push({ id: 'daily', label: 'Daily Report' });
@@ -37,6 +52,8 @@ export const StaffReportsView: React.FC<StaffReportsViewProps> = ({ user }) => {
     user.permissions.viewAnnualReports,
   ]);
 
+  const isBoth = user.department === 'both';
+  const [vehicleFilter, setVehicleFilter] = useState<'all' | VehicleType>('all');
   const [range, setRange] = useState<ReportRange>(allowedRanges[0]?.id || 'daily');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -54,7 +71,7 @@ export const StaffReportsView: React.FC<StaffReportsViewProps> = ({ user }) => {
       if (!silent) setLoading(true);
       setError('');
       try {
-        const res = await fetchStaffReports(range);
+        const res = await fetchStaffReports(range, isBoth ? vehicleFilter : undefined);
         setReport(res);
       } catch (err) {
         if (!silent) {
@@ -64,7 +81,7 @@ export const StaffReportsView: React.FC<StaffReportsViewProps> = ({ user }) => {
         if (!silent) setLoading(false);
       }
     },
-    [allowedRanges.length, range]
+    [allowedRanges.length, range, isBoth, vehicleFilter]
   );
 
   useEffect(() => {
@@ -79,6 +96,7 @@ export const StaffReportsView: React.FC<StaffReportsViewProps> = ({ user }) => {
         evt.type === 'entry_deleted' ||
         evt.type === 'entries_synced' ||
         evt.type === 'data_cleared' ||
+        evt.type === 'day_rollover' ||
         evt.type === 'permissions_updated'
       ) {
         void loadReport(true);
@@ -86,9 +104,81 @@ export const StaffReportsView: React.FC<StaffReportsViewProps> = ({ user }) => {
     });
   }, [loadReport]);
 
-  const deptLabel = user.department === 'motorcycle' ? 'Motorcycle' : 'Car';
+  useEffect(() => {
+    if (prevCloudSigRef.current === cloudEntriesSig) return;
+    prevCloudSigRef.current = cloudEntriesSig;
+    void loadReport(true);
+  }, [cloudEntriesSig, loadReport]);
+
+  useEffect(() => {
+    let knownPktDate = getPktDateStr();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void loadReport(true);
+      }
+    };
+    window.addEventListener('focus', onVisible);
+    document.addEventListener('visibilitychange', onVisible);
+    const interval = setInterval(() => {
+      const nextPktDate = getPktDateStr();
+      if (nextPktDate !== knownPktDate) {
+        knownPktDate = nextPktDate;
+        void loadReport(true);
+        return;
+      }
+      if (document.visibilityState === 'visible' && !isRealtimeConnected()) {
+        void loadReport(true);
+      }
+    }, 5000);
+    return () => {
+      window.removeEventListener('focus', onVisible);
+      document.removeEventListener('visibilitychange', onVisible);
+      clearInterval(interval);
+    };
+  }, [loadReport]);
+
+  const deptLabel =
+    user.department === 'both'
+      ? vehicleFilter === 'car'
+        ? 'Car'
+        : vehicleFilter === 'motorcycle'
+        ? 'Motorcycle'
+        : 'All Vehicles'
+      : user.department === 'motorcycle'
+      ? 'Motorcycle'
+      : 'Car';
   const showFinancial = Boolean(report?.financialAllowed && user.permissions.viewFinancialReports);
   const canExport = user.permissions.exportReports;
+
+  const handlePrintReport = async () => {
+    if (!report) return;
+    const rowsHtml = report.series
+      .map(
+        (r) =>
+          `<tr><td>${escapeReportHtml(r.label)}</td><td class="num">${r.totalVehicles}</td>${
+            showFinancial ? `<td class="num">${escapeReportHtml(formatPkr(r.totalIncome))}</td>` : ''
+          }</tr>`
+      )
+      .join('');
+    await printA4ReportHtml(
+      `Sheikh Yaseen Tower - ${deptLabel} Report`,
+      `<div class="hdr"><h1>Sheikh Yaseen Tower - ${escapeReportHtml(deptLabel)} Parking Report</h1><p>Period: ${escapeReportHtml(
+        report.startDate
+      )} to ${escapeReportHtml(report.endDate)} · Staff: ${escapeReportHtml(user.fullName)}</p></div>
+      <div class="kpis"><div class="kpi"><div class="kpi-label">Total Vehicles</div><div class="kpi-val">${
+        report.totals.totalVehicles
+      }</div></div>${
+        showFinancial
+          ? `<div class="kpi"><div class="kpi-label">Total Collection</div><div class="kpi-val">${escapeReportHtml(
+              formatPkr(report.totals.totalIncome)
+            )}</div></div>`
+          : ''
+      }</div>
+      <table><thead><tr><th>Date / Period</th><th class="num">Vehicles</th>${
+        showFinancial ? '<th class="num">Income (PKR)</th>' : ''
+      }</tr></thead><tbody>${rowsHtml || '<tr><td colspan="3">No records found.</td></tr>'}</tbody></table>`
+    );
+  };
 
   const handleExport = async (kind: 'csv' | 'xlsx') => {
     if (!report || !canExport) return;
@@ -97,6 +187,7 @@ export const StaffReportsView: React.FC<StaffReportsViewProps> = ({ user }) => {
       const res = await fetchStaffExportRecords({
         startDate: report.startDate,
         endDate: report.endDate,
+        vehicleType: isBoth && vehicleFilter !== 'all' ? vehicleFilter : undefined,
       });
       const includeFinance = res.financialAllowed;
       if (kind === 'csv') {
@@ -173,6 +264,7 @@ export const StaffReportsView: React.FC<StaffReportsViewProps> = ({ user }) => {
           { column: 'Time', type: String, value: (row: Row) => row.time, width: 12 },
           { column: 'Staff Member', type: String, value: (row: Row) => row.staffName, width: 18 },
         ];
+        const { default: writeXlsxFile } = await import('write-excel-file/browser');
         await writeXlsxFile(rows, {
           columns,
           sheet: `${deptLabel} ${range}`,
@@ -212,6 +304,18 @@ export const StaffReportsView: React.FC<StaffReportsViewProps> = ({ user }) => {
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          {isBoth && (
+            <select
+              value={vehicleFilter}
+              onChange={(e) => setVehicleFilter(e.target.value as 'all' | VehicleType)}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-[#0B192C]"
+            >
+              <option value="all">All Vehicles</option>
+              <option value="car">Car Only</option>
+              <option value="motorcycle">Motorcycle Only</option>
+            </select>
+          )}
+
           <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
             {allowedRanges.map((tab) => (
               <button
@@ -226,6 +330,16 @@ export const StaffReportsView: React.FC<StaffReportsViewProps> = ({ user }) => {
               </button>
             ))}
           </div>
+
+          <button
+            type="button"
+            disabled={!report}
+            onClick={() => void handlePrintReport()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-[#0B192C] hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+          >
+            <Printer className="w-3.5 h-3.5" />
+            Print Report
+          </button>
 
           {canExport && (
             <div className="flex items-center gap-2">

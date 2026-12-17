@@ -1,7 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { Clock, Printer, Tag } from 'lucide-react';
+import { Building2, Clock, Hash, Printer, Tag } from 'lucide-react';
 import type { ParkingEntry, ParkingSettings, PrinterMode, PrinterPaperWidth } from '../../types/parking';
-import { updatePrinterSettings, updateRates, updateWorkingHours } from '../../services/api';
+import {
+  updateGeneralSettings,
+  updatePrinterSettings,
+  updateRates,
+  updateWorkingHours,
+} from '../../services/api';
+import { useFirebaseSync } from '../../services/firebaseSync';
 import { checkPrinterStatus, isPrintLocked, triggerReceiptPrint } from '../../services/printerService';
 import { formatPkr, formatReceiptTimings, getPktDateStr } from '../../utils/pktTime';
 import { ThermalReceipt } from '../ThermalReceipt';
@@ -12,6 +18,26 @@ interface OwnerSettingsViewProps {
 }
 
 export const OwnerSettingsView: React.FC<OwnerSettingsViewProps> = ({ settings, onSettingsUpdated }) => {
+  const { cloudRole, saveCloudSettings } = useFirebaseSync();
+
+  // Business Name & Receipt Customization
+  const [businessName, setBusinessName] = useState(settings.businessName || 'SHEIKH YASEEN TOWER');
+  const [receiptHeader, setReceiptHeader] = useState(settings.receiptHeader || 'PARKING RECEIPT');
+  const [receiptFooter, setReceiptFooter] = useState(
+    settings.receiptFooter || 'Thankyou For parking'
+  );
+  const [receiptShowCharges, setReceiptShowCharges] = useState(settings.receiptShowCharges !== false);
+
+  // Separate Car & Motorcycle Token Sequences
+  const [carTokenStart, setCarTokenStart] = useState(String(settings.carTokenStart || 1));
+  const [motorcycleTokenStart, setMotorcycleTokenStart] = useState(String(settings.motorcycleTokenStart || 1));
+  const [carTokenPrefix, setCarTokenPrefix] = useState(settings.carTokenPrefix || 'C');
+  const [motorcycleTokenPrefix, setMotorcycleTokenPrefix] = useState(settings.motorcycleTokenPrefix || 'M');
+  const [tokenResetDaily, setTokenResetDaily] = useState(settings.tokenResetDaily !== false);
+  const [generalMsg, setGeneralMsg] = useState('');
+  const [generalErr, setGeneralErr] = useState('');
+  const [generalSaving, setGeneralSaving] = useState(false);
+
   // Rates State
   const [carRate, setCarRate] = useState(String(settings.carRate));
   const [motorcycleRate, setMotorcycleRate] = useState(String(settings.motorcycleRate));
@@ -35,6 +61,15 @@ export const OwnerSettingsView: React.FC<OwnerSettingsViewProps> = ({ settings, 
   const [testPrinting, setTestPrinting] = useState(false);
 
   useEffect(() => {
+    setBusinessName(settings.businessName || 'SHEIKH YASEEN TOWER');
+    setReceiptHeader(settings.receiptHeader || 'PARKING RECEIPT');
+    setReceiptFooter(settings.receiptFooter || 'Thankyou For parking');
+    setReceiptShowCharges(settings.receiptShowCharges !== false);
+    setCarTokenStart(String(settings.carTokenStart || 1));
+    setMotorcycleTokenStart(String(settings.motorcycleTokenStart || 1));
+    setCarTokenPrefix(settings.carTokenPrefix || 'C');
+    setMotorcycleTokenPrefix(settings.motorcycleTokenPrefix || 'M');
+    setTokenResetDaily(settings.tokenResetDaily !== false);
     setCarRate(String(settings.carRate));
     setMotorcycleRate(String(settings.motorcycleRate));
     setStartTime(settings.serviceStartTime);
@@ -45,6 +80,39 @@ export const OwnerSettingsView: React.FC<OwnerSettingsViewProps> = ({ settings, 
     setQzPrinterName(settings.qzPrinterName);
   }, [settings]);
 
+  const syncSettingsToCloudIfAdmin = (updated: ParkingSettings) => {
+    if (cloudRole === 'admin') {
+      void saveCloudSettings(updated).catch(() => {});
+    }
+  };
+
+  const handleSaveGeneral = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setGeneralSaving(true);
+    setGeneralMsg('');
+    setGeneralErr('');
+    try {
+      const res = await updateGeneralSettings({
+        businessName: businessName.trim(),
+        receiptHeader: receiptHeader.trim(),
+        receiptFooter: receiptFooter.trim(),
+        receiptShowCharges,
+        carTokenStart: Math.max(1, Math.round(Number(carTokenStart) || 1)),
+        motorcycleTokenStart: Math.max(1, Math.round(Number(motorcycleTokenStart) || 1)),
+        carTokenPrefix: carTokenPrefix.trim().toUpperCase(),
+        motorcycleTokenPrefix: motorcycleTokenPrefix.trim().toUpperCase(),
+        tokenResetDaily,
+      });
+      onSettingsUpdated(res.settings);
+      syncSettingsToCloudIfAdmin(res.settings);
+      setGeneralMsg('Receipt customization and token sequence rules saved.');
+    } catch (err) {
+      setGeneralErr(err instanceof Error ? err.message : 'Failed to save receipt and token settings.');
+    } finally {
+      setGeneralSaving(false);
+    }
+  };
+
   const handleSaveRates = async (e: React.FormEvent) => {
     e.preventDefault();
     setRatesSaving(true);
@@ -52,6 +120,7 @@ export const OwnerSettingsView: React.FC<OwnerSettingsViewProps> = ({ settings, 
     try {
       const res = await updateRates(Number(carRate), Number(motorcycleRate));
       onSettingsUpdated(res.settings);
+      syncSettingsToCloudIfAdmin(res.settings);
       setRatesMsg('Parking rates updated. Applied to all future entries (historical records preserved).');
     } catch (err) {
       setRatesMsg(err instanceof Error ? err.message : 'Failed to update rates.');
@@ -67,6 +136,7 @@ export const OwnerSettingsView: React.FC<OwnerSettingsViewProps> = ({ settings, 
     try {
       const res = await updateWorkingHours(startTime, endTime, is24_7);
       onSettingsUpdated(res.settings);
+      syncSettingsToCloudIfAdmin(res.settings);
       setHoursMsg('Service hours updated and reflected on all thermal receipts.');
     } catch (err) {
       setHoursMsg(err instanceof Error ? err.message : 'Failed to update service timings.');
@@ -83,12 +153,52 @@ export const OwnerSettingsView: React.FC<OwnerSettingsViewProps> = ({ settings, 
     try {
       const res = await updatePrinterSettings(paperWidth, printerMode, qzPrinterName);
       onSettingsUpdated(res.settings);
+      syncSettingsToCloudIfAdmin(res.settings);
       setPrinterMsg('Printer settings saved.');
     } catch (err) {
       setPrinterErr(err instanceof Error ? err.message : 'Failed to save printer settings.');
     } finally {
       setPrinterSaving(false);
     }
+  };
+
+  const previewSettings: ParkingSettings = {
+    ...settings,
+    businessName: businessName || 'SHEIKH YASEEN TOWER',
+    receiptHeader: receiptHeader || 'PARKING RECEIPT',
+    receiptFooter: receiptFooter || 'Thankyou For parking',
+    receiptShowCharges,
+    carTokenStart: Math.max(1, Math.round(Number(carTokenStart) || 1)),
+    motorcycleTokenStart: Math.max(1, Math.round(Number(motorcycleTokenStart) || 1)),
+    carTokenPrefix: carTokenPrefix || 'C',
+    motorcycleTokenPrefix: motorcycleTokenPrefix || 'M',
+    tokenResetDaily,
+    carRate: Number(carRate) || 0,
+    motorcycleRate: Number(motorcycleRate) || 0,
+    serviceStartTime: startTime,
+    serviceEndTime: endTime,
+    is24_7,
+    printerPaperWidth: paperWidth,
+    printerMode,
+    qzPrinterName,
+  };
+
+  const sampleReceiptEntry: ParkingEntry = {
+    clientEntryId: 'sample-preview',
+    ticketNumber: `SYT-${(carTokenPrefix || 'C').toUpperCase()}-TEST-0${String(
+      Math.max(1, Number(carTokenStart) || 1)
+    ).padStart(3, '0')}`,
+    dailyTokenNumber: Math.max(1, Math.round(Number(carTokenStart) || 1)),
+    tokenDate: getPktDateStr(),
+    vehicleRegistration: 'ABC-123',
+    vehicleType: 'car',
+    parkingAmount: Number(carRate) || 100,
+    entryDatetime: new Date().toISOString(),
+    entryPktDate: getPktDateStr(),
+    staffId: 1,
+    staffName: 'Owner',
+    syncStatus: 'synced',
+    deviceId: 'OWNER-TEST',
   };
 
   const handleTestPrint = async () => {
@@ -117,45 +227,171 @@ export const OwnerSettingsView: React.FC<OwnerSettingsViewProps> = ({ settings, 
     }
   };
 
-  const previewSettings: ParkingSettings = {
-    ...settings,
-    carRate: Number(carRate) || 0,
-    motorcycleRate: Number(motorcycleRate) || 0,
-    serviceStartTime: startTime,
-    serviceEndTime: endTime,
-    is24_7,
-    printerPaperWidth: paperWidth,
-    printerMode,
-    qzPrinterName,
-  };
-
-  const sampleReceiptEntry: ParkingEntry = {
-    clientEntryId: 'sample-preview',
-    ticketNumber: 'SYT-TEST-0177',
-    dailyTokenNumber: 177,
-    tokenDate: getPktDateStr(),
-    vehicleRegistration: 'ABC-123',
-    vehicleType: 'car',
-    parkingAmount: Number(carRate) || 100,
-    entryDatetime: new Date().toISOString(),
-    entryPktDate: getPktDateStr(),
-    staffId: 1,
-    staffName: 'Owner',
-    syncStatus: 'synced',
-    deviceId: 'OWNER-TEST',
-  };
-
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-bold text-[#0B192C]">Parking Rates, Hours &amp; Printer Settings</h1>
+        <h1 className="text-2xl font-bold text-[#0B192C]">
+          Rates, Business Name, Token Sequences &amp; Printer Settings
+        </h1>
         <p className="text-xs text-slate-500 mt-0.5">
-          Configure PKR entry rates, working hours, 24/7 operation, and 80mm / 58mm thermal printing
+          Configure rates, receipt customization, separate Car/Motorcycle token numbering, working hours, and 80mm / 58mm thermal printing
         </p>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         <div className="lg:col-span-7 space-y-6">
+          {/* Business Name, Receipt Customization & Token Sequence Settings */}
+          <form onSubmit={handleSaveGeneral} className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+            <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
+              <Building2 className="w-4 h-4 text-[#B5892E]" />
+              <h2 className="text-base font-bold text-[#0B192C]">
+                Business Info, Receipt Layout &amp; Token Numbering
+              </h2>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-slate-600 mb-1">Business Name</label>
+                <input
+                  type="text"
+                  required
+                  value={businessName}
+                  onChange={(e) => setBusinessName(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm font-semibold focus:outline-none focus:border-[#0B192C]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">Receipt Title</label>
+                <input
+                  type="text"
+                  required
+                  value={receiptHeader}
+                  onChange={(e) => setReceiptHeader(e.target.value)}
+                  placeholder="PARKING RECEIPT"
+                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm focus:outline-none focus:border-[#0B192C]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">Receipt Footer Message</label>
+                <input
+                  type="text"
+                  required
+                  value={receiptFooter}
+                  onChange={(e) => setReceiptFooter(e.target.value)}
+                  placeholder="Thankyou For parking"
+                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm focus:outline-none focus:border-[#0B192C]"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-4 p-3.5 rounded-lg bg-slate-50 border border-slate-200">
+              <div>
+                <div className="text-xs font-bold text-[#0B192C]">Show Parking Charges on Receipt</div>
+                <div className="text-[11px] text-slate-500">
+                  Toggle visibility of the Parking Charges line on 80mm / 58mm thermal receipts
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReceiptShowCharges((v) => !v)}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                  receiptShowCharges
+                    ? 'bg-[#0B192C] text-[#E8C56E]'
+                    : 'bg-white border border-slate-300 text-slate-700'
+                }`}
+              >
+                {receiptShowCharges ? 'Shown' : 'Hidden'}
+              </button>
+            </div>
+
+            <div className="pt-2 border-t border-slate-100 space-y-3">
+              <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-600">
+                <Hash className="w-3.5 h-3.5 text-[#B5892E]" />
+                Separate Car &amp; Motorcycle Token Counters
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Car Start Token</label>
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    value={carTokenStart}
+                    onChange={(e) => setCarTokenStart(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:border-[#0B192C]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Car Prefix</label>
+                  <input
+                    type="text"
+                    maxLength={4}
+                    value={carTokenPrefix}
+                    onChange={(e) => setCarTokenPrefix(e.target.value.toUpperCase())}
+                    placeholder="C"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono uppercase focus:outline-none focus:border-[#0B192C]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Moto Start Token</label>
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    value={motorcycleTokenStart}
+                    onChange={(e) => setMotorcycleTokenStart(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:border-[#0B192C]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Moto Prefix</label>
+                  <input
+                    type="text"
+                    maxLength={4}
+                    value={motorcycleTokenPrefix}
+                    onChange={(e) => setMotorcycleTokenPrefix(e.target.value.toUpperCase())}
+                    placeholder="M"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono uppercase focus:outline-none focus:border-[#0B192C]"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-4 p-3.5 rounded-lg bg-slate-50 border border-slate-200">
+                <div>
+                  <div className="text-xs font-bold text-[#0B192C]">Daily Token Reset (00:00 PKT)</div>
+                  <div className="text-[11px] text-slate-500">
+                    Reset Car &amp; Motorcycle token numbers each day, or keep continuous across days
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTokenResetDaily((v) => !v)}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                    tokenResetDaily
+                      ? 'bg-[#0B192C] text-[#E8C56E]'
+                      : 'bg-white border border-slate-300 text-slate-700'
+                  }`}
+                >
+                  {tokenResetDaily ? 'Daily Reset' : 'Continuous'}
+                </button>
+              </div>
+            </div>
+
+            {generalMsg && <div className="text-xs font-semibold text-emerald-700">{generalMsg}</div>}
+            {generalErr && <div className="text-xs font-semibold text-red-600">{generalErr}</div>}
+
+            <button
+              type="submit"
+              disabled={generalSaving}
+              className="rounded-lg bg-[#0B192C] text-white px-5 py-2.5 text-xs font-semibold hover:bg-[#132948] disabled:opacity-50 cursor-pointer"
+            >
+              {generalSaving ? 'Saving...' : 'Save Receipt & Token Settings'}
+            </button>
+          </form>
+
           {/* Parking Rate Management */}
           <form onSubmit={handleSaveRates} className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
             <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
@@ -301,17 +537,17 @@ export const OwnerSettingsView: React.FC<OwnerSettingsViewProps> = ({ settings, 
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Automatic Printing Mode</label>
+                <label className="block text-xs font-medium text-slate-600 mb-1">Printing Mode</label>
                 <select
                   value={printerMode}
                   onChange={(e) => setPrinterMode(e.target.value as PrinterMode)}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:outline-none focus:border-[#0B192C]"
                 >
-                  <option value="browser_auto">Browser Auto / Kiosk Silent Print</option>
+                  <option value="browser_auto">Direct Browser Print (Shows Printer Dialog / Kiosk)</option>
                   <option value="local_bridge">Local Thermal Print Bridge (127.0.0.1:9191)</option>
-                  <option value="qz_tray">QZ Tray Bridge (Raw ESC/POS)</option>
-                  <option value="web_serial">WebSerial Direct USB/Serial (ESC/POS)</option>
-                  <option value="preview_only">Preview Only (No Print Dialog)</option>
+                  <option value="web_serial">Direct USB / Serial Thermal (WebSerial ESC/POS)</option>
+                  <option value="qz_tray">QZ Tray Service (Raw ESC/POS)</option>
+                  <option value="preview_only">Disabled (Save Records Only)</option>
                 </select>
               </div>
             </div>
@@ -330,6 +566,22 @@ export const OwnerSettingsView: React.FC<OwnerSettingsViewProps> = ({ settings, 
                   placeholder="POS-80"
                   className="w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm font-mono focus:outline-none focus:border-[#0B192C]"
                 />
+              </div>
+            )}
+
+            {printerMode === 'local_bridge' && (
+              <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-[11px] text-slate-600 leading-relaxed">
+                <strong className="text-[#0B192C]">Direct Automatic ESC/POS Printing (No Print Dialog / No PDF):</strong>{' '}
+                Run <code className="font-mono bg-white px-1 py-0.5 rounded border border-slate-200">print-bridge/start-print-bridge.bat</code>{' '}
+                on the gate PC (port 9191) or connect your USB printer directly with <em>Connect USB Printer</em>. Every <strong>ENTER</strong> saves once and prints 1 receipt automatically.
+              </div>
+            )}
+
+            {printerMode === 'browser_auto' && (
+              <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-[11px] text-slate-600 leading-relaxed">
+                <strong className="text-[#0B192C]">Direct Browser Print:</strong>{' '}
+                Opens your Edge/Chrome system Print dialog straight to your 80mm thermal printer (no PDF download). To skip the dialog and print silently, launch Chrome/Edge with{' '}
+                <code className="font-mono bg-white px-1 py-0.5 rounded border border-slate-200">--kiosk-printing</code>.
               </div>
             )}
 
@@ -358,17 +610,17 @@ export const OwnerSettingsView: React.FC<OwnerSettingsViewProps> = ({ settings, 
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-4 py-2.5 text-xs font-semibold text-[#0B192C] hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
               >
                 <Printer className="w-3.5 h-3.5" />
-                {testPrinting ? 'Printing...' : 'Test Print Sample Receipt'}
+                {testPrinting ? 'Printing...' : 'Test Direct Print'}
               </button>
             </div>
           </form>
         </div>
 
         {/* Live Receipt Preview */}
-        <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6">
+        <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 lg:sticky lg:top-20">
           <div className="border-b border-slate-100 pb-3 mb-5">
             <h2 className="text-base font-bold text-[#0B192C]">Live Receipt Preview ({paperWidth})</h2>
-            <p className="text-xs text-slate-500">Reflects current timings and rate settings</p>
+            <p className="text-xs text-slate-500">Reflects business name, custom header/footer, timings, and rates</p>
           </div>
           <div className="bg-slate-100 rounded-lg p-6 flex justify-center">
             <ThermalReceipt entry={sampleReceiptEntry} settings={previewSettings} isPrintTarget={true} />

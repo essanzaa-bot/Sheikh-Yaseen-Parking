@@ -1,7 +1,8 @@
 import type { ParkingEntry, ParkingSettings, PrinterMode } from '../types/parking';
 import {
   formatPkr,
-  formatPktReceiptDateTime,
+  formatPktDate,
+  formatPktShortTime,
   formatReceiptTimings,
 } from '../utils/pktTime';
 
@@ -55,53 +56,69 @@ export function isPrintLocked(): boolean {
   return printLockActive;
 }
 
-export function buildEscPosReceiptCommands(entry: ParkingEntry, settings: ParkingSettings): string[] {
-  const widthChars = settings.printerPaperWidth === '58mm' ? 32 : 42;
-  const solidLine = '_'.repeat(widthChars);
-  const heading = entry.vehicleType === 'car' ? 'CAR PARKING' : 'MOTORCYCLE PARKING';
-  const timings = formatReceiptTimings(settings.serviceStartTime, settings.serviceEndTime, settings.is24_7);
-  const dateTimeStr = formatPktReceiptDateTime(entry.entryDatetime);
-  const amountStr = formatPkr(entry.parkingAmount);
+function formatEscPosTwoCol(left: string, right: string, widthChars: number): string {
+  const cleanLeft = left.trim();
+  const cleanRight = right.trim();
+  const spaces = Math.max(1, widthChars - cleanLeft.length - cleanRight.length);
+  return `${cleanLeft}${' '.repeat(spaces)}${cleanRight}\n`;
+}
 
-  return [
+export function buildEscPosReceiptCommands(entry: ParkingEntry, settings: ParkingSettings): string[] {
+  const is58mm = settings.printerPaperWidth === '58mm';
+  const widthChars = is58mm ? 32 : 42;
+  const solidLine = '-'.repeat(widthChars);
+  const businessName = (settings.businessName || 'SHEIKH YASEEN TOWER').trim().toUpperCase();
+  const receiptHeader = (settings.receiptHeader || 'PARKING RECEIPT').trim().toUpperCase();
+  const receiptFooter = (settings.receiptFooter || 'Thankyou For parking').trim() || 'Thankyou For parking';
+  const timings = formatReceiptTimings(settings.serviceStartTime, settings.serviceEndTime, settings.is24_7);
+  const dateStr = formatPktDate(entry.entryDatetime);
+  const timeStr = formatPktShortTime(entry.entryDatetime);
+  const vehicleTypeLabel = entry.vehicleType === 'car' ? 'Car' : 'Motorcycle';
+  const amountStr = formatPkr(entry.parkingAmount);
+  const showCharges = settings.receiptShowCharges !== false;
+  const plateFitsDouble = is58mm ? entry.vehicleRegistration.length <= 10 : entry.vehicleRegistration.length <= 14;
+
+  const lines: string[] = [
     INIT,
     ALIGN_CENTER,
     BOLD_ON,
-    SIZE_DOUBLE_W_H,
-    'Sheikh Yaseen Tower\n',
-    SIZE_NORMAL,
+    `${businessName}\n`,
+    `${receiptHeader}\n`,
     BOLD_OFF,
-    `${solidLine}\n`,
-    BOLD_ON,
-    `${heading}\n`,
-    BOLD_OFF,
-    `${solidLine}\n`,
-    BOLD_ON,
     `${timings}\n`,
-    BOLD_OFF,
-    ALIGN_LEFT,
-    `DATE    : ${dateTimeStr}\n`,
-    'VEH NO:   ',
-    BOLD_ON,
-    `${entry.vehicleRegistration}\n`,
-    BOLD_OFF,
-    'AMOUNT :  ',
-    BOLD_ON,
-    `${amountStr}\n`,
-    BOLD_OFF,
     `${solidLine}\n`,
-    'TOKEN NO:   ',
+    'TOKEN NO\n',
     BOLD_ON,
     SIZE_TOKEN_HUGE,
     `${entry.dailyTokenNumber}\n`,
     SIZE_NORMAL,
     BOLD_OFF,
+    `${solidLine}\n`,
+    ALIGN_LEFT,
+    'VEH NO: ',
+    BOLD_ON,
+    plateFitsDouble ? SIZE_DOUBLE_W_H : SIZE_NORMAL,
+    `${entry.vehicleRegistration}\n`,
+    SIZE_NORMAL,
+    BOLD_OFF,
+    formatEscPosTwoCol('VEHICLE TYPE', vehicleTypeLabel, widthChars),
+    formatEscPosTwoCol('DATE', dateStr, widthChars),
+    formatEscPosTwoCol('TIME', timeStr, widthChars),
+  ];
+
+  if (showCharges) {
+    lines.push(BOLD_ON, formatEscPosTwoCol('PARKING CHARGES', amountStr, widthChars), BOLD_OFF);
+  }
+
+  lines.push(
     ALIGN_CENTER,
     `${solidLine}\n`,
-    '--- Thankyou For parking ---\n',
+    `${receiptFooter}\n`,
     '\n\n',
-    CUT_PARTIAL,
-  ];
+    CUT_PARTIAL
+  );
+
+  return lines;
 }
 
 // Keep reference to an opened WebSerial port if paired
@@ -284,19 +301,36 @@ export function buildIsolatedReceiptHtml(
 ): string {
   const is58mm = settings.printerPaperWidth === '58mm';
   const pageWidthMm = is58mm ? 58 : 80;
-  // Always keep pageHeightMm strictly greater than pageWidthMm so Chrome never auto-switches to Landscape
-  const portraitHeightMm = Math.max(pageWidthMm + 18, pageHeightMm);
+  // Keep height strictly > pageWidthMm so print engine never auto-rotates to Landscape
+  const portraitHeightMm = Math.max(pageWidthMm + 6, pageHeightMm);
 
-  const heading = entry.vehicleType === 'car' ? 'CAR PARKING' : 'MOTORCYCLE PARKING';
+  const businessName = (settings.businessName || 'SHEIKH YASEEN TOWER').trim().toUpperCase();
+  const receiptHeader = (settings.receiptHeader || 'PARKING RECEIPT').trim().toUpperCase();
+  const receiptFooter = (settings.receiptFooter || 'Thankyou For parking').trim() || 'Thankyou For parking';
+  const showCharges = settings.receiptShowCharges !== false;
   const timings = formatReceiptTimings(settings.serviceStartTime, settings.serviceEndTime, settings.is24_7);
-  const formattedDateTime = formatPktReceiptDateTime(entry.entryDatetime);
+  const formattedDate = formatPktDate(entry.entryDatetime);
+  const formattedTime = formatPktShortTime(entry.entryDatetime);
   const formattedAmount = formatPkr(entry.parkingAmount);
+  const vehicleTypeLabel = entry.vehicleType === 'car' ? 'Car' : 'Motorcycle';
+  const plateLen = entry.vehicleRegistration.length;
+  const vehFontPx = is58mm
+    ? plateLen >= 11
+      ? '16px'
+      : plateLen >= 8
+      ? '20px'
+      : '24px'
+    : plateLen >= 11
+    ? '20px'
+    : plateLen >= 8
+    ? '25px'
+    : '30px';
 
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Parking Receipt #${entry.dailyTokenNumber}</title>
+  <title>Sheikh Yaseen Tower Parking Receipt</title>
   <style>
     * {
       box-sizing: border-box;
@@ -306,22 +340,23 @@ export function buildIsolatedReceiptHtml(
     html, body {
       margin: 0;
       padding: 0;
-      width: ${pageWidthMm}mm;
+      width: 100%;
+      max-width: ${pageWidthMm}mm;
       height: auto;
       min-height: 0;
       background: #ffffff;
       color: #000000;
       font-family: Arial, Helvetica, sans-serif;
-      overflow: visible;
+      overflow: hidden;
     }
     .receipt-root {
-      width: ${pageWidthMm}mm;
+      width: 100%;
       max-width: ${pageWidthMm}mm;
       margin: 0 auto;
-      padding: ${is58mm ? '2.5mm 3mm' : '3mm 4mm'};
+      padding: ${is58mm ? '3mm 2.5mm 3.5mm 2.5mm' : '4mm 3mm 4.5mm 3mm'};
       background: #ffffff;
       color: #000000;
-      font-size: ${is58mm ? '11px' : '13px'};
+      font-size: ${is58mm ? '11px' : '12.5px'};
       line-height: 1.25;
       break-inside: avoid;
       page-break-inside: avoid;
@@ -330,177 +365,173 @@ export function buildIsolatedReceiptHtml(
     }
     @media print {
       html, body {
-        width: ${pageWidthMm}mm !important;
+        width: 100% !important;
+        max-width: ${pageWidthMm}mm !important;
         height: auto !important;
+        max-height: ${portraitHeightMm}mm !important;
         margin: 0 !important;
         padding: 0 !important;
+        overflow: hidden !important;
+        break-after: avoid !important;
+        page-break-after: avoid !important;
       }
       .receipt-root {
-        width: ${pageWidthMm}mm !important;
+        width: 100% !important;
         max-width: ${pageWidthMm}mm !important;
+        overflow: hidden !important;
+        break-inside: avoid !important;
+        page-break-inside: avoid !important;
+        break-after: avoid !important;
+        page-break-after: avoid !important;
       }
     }
-    .title-wrap {
+    .header-wrap {
       text-align: center;
-      padding-bottom: 6px;
+      padding-bottom: ${is58mm ? '8px' : '10px'};
     }
     .title {
-      font-family: Georgia, 'Times New Roman', Times, serif;
+      font-family: Georgia, 'Times New Roman', serif;
       font-weight: 700;
-      letter-spacing: -0.01em;
-      font-size: ${is58mm ? '17px' : '23px'};
-      line-height: 1.15;
-    }
-    .rule {
-      border-top: 1.5px solid #000000;
-      margin: 0;
-    }
-    .heading-wrap {
-      text-align: center;
-      padding: 4px 0;
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+      font-size: ${is58mm ? '15px' : '19px'};
+      line-height: 1.18;
     }
     .heading {
       font-weight: 600;
-      letter-spacing: 0.08em;
+      letter-spacing: 0.05em;
       text-transform: uppercase;
-      font-size: ${is58mm ? '12px' : '15px'};
+      margin-top: 4px;
+      font-size: ${is58mm ? '11px' : '13px'};
       line-height: 1.2;
-    }
-    .timings-wrap {
-      text-align: center;
-      padding: 6px 0 4px 0;
     }
     .timings {
       font-weight: 600;
-      font-size: ${is58mm ? '12px' : '14.5px'};
+      margin-top: 3px;
+      font-size: ${is58mm ? '10.5px' : '12px'};
       line-height: 1.2;
     }
+    .rule {
+      border-top: 1px solid #000000;
+      margin: 0;
+    }
+    .token-section {
+      padding: ${is58mm ? '8px 0' : '10px 0'};
+      text-align: center;
+    }
+    .token-label {
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      line-height: 1.2;
+      font-size: ${is58mm ? '11px' : '12.5px'};
+    }
+    .token-num {
+      font-weight: 800;
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
+      margin-top: 6px;
+      font-size: ${is58mm ? '28px' : '36px'};
+    }
     .details {
-      margin-top: 4px;
-      margin-bottom: 8px;
-      font-size: ${is58mm ? '11px' : '13.5px'};
+      padding: ${is58mm ? '9px 0' : '11px 0'};
+      font-size: ${is58mm ? '11px' : '12.5px'};
       line-height: 1.25;
     }
     .row {
       display: flex;
       align-items: baseline;
-      gap: 8px;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .row-veh {
+      align-items: center;
     }
     .row + .row {
-      margin-top: 6px;
+      margin-top: ${is58mm ? '7px' : '9px'};
     }
     .label-col {
-      font-weight: 500;
+      font-weight: 600;
+      text-transform: uppercase;
       flex-shrink: 0;
-      width: ${is58mm ? '64px' : '84px'};
-    }
-    .label-split {
-      display: flex;
-      align-items: baseline;
-      justify-content: space-between;
+      font-size: ${is58mm ? '10px' : '11.5px'};
     }
     .val-col {
       flex: 1;
-      text-align: center;
-      font-variant-numeric: tabular-nums;
-    }
-    .date-val {
+      text-align: right;
       font-weight: 600;
-      white-space: nowrap;
-      font-size: ${is58mm ? '10.5px' : '13px'};
+      font-variant-numeric: tabular-nums;
+      font-size: ${is58mm ? '11px' : '13px'};
     }
     .veh-val {
-      font-weight: 700;
+      font-weight: 800;
       letter-spacing: 0.03em;
-      font-size: ${is58mm ? '15px' : '18px'};
+      line-height: 1;
+      word-break: break-word;
+      font-size: ${vehFontPx};
     }
     .amount-val {
-      font-weight: 700;
-      font-size: ${is58mm ? '14px' : '17px'};
+      font-weight: 800;
+      font-size: ${is58mm ? '13px' : '15.5px'};
     }
-    .token-row {
-      padding: 6px 0;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-    .token-label {
-      font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-      flex-shrink: 0;
-      font-size: ${is58mm ? '13px' : '17px'};
-    }
-    .token-num {
-      font-weight: 700;
-      line-height: 1;
-      font-variant-numeric: tabular-nums;
-      padding-right: 8px;
-      font-size: ${is58mm ? '30px' : '38px'};
-    }
-    .footer-line-wrap {
-      padding: 8px 0 2px 0;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .footer-rule {
-      flex: 1;
-      border-top: 1.5px solid #000000;
+    .footer-wrap {
+      padding: ${is58mm ? '9px 0 2px 0' : '11px 0 2px 0'};
+      text-align: center;
     }
     .thanks {
-      font-family: Georgia, 'Times New Roman', Times, serif;
-      font-weight: 500;
-      white-space: nowrap;
-      font-size: ${is58mm ? '11px' : '13.5px'};
+      font-weight: 600;
+      font-size: ${is58mm ? '11.5px' : '13.5px'};
     }
   </style>
   <style id="syt-dynamic-page">
     @page {
       size: ${pageWidthMm}mm ${portraitHeightMm}mm;
-      size: ${pageWidthMm}mm auto;
       margin: 0;
     }
   </style>
 </head>
 <body>
   <div id="syt-receipt-box" class="receipt-root">
-    <div class="title-wrap">
-      <div class="title">Sheikh Yaseen Tower</div>
-    </div>
-    <div class="rule"></div>
-    <div class="heading-wrap">
-      <div class="heading">${escapeHtml(heading)}</div>
-    </div>
-    <div class="rule"></div>
-    <div class="timings-wrap">
+    <div class="header-wrap">
+      <div class="title">${escapeHtml(businessName)}</div>
+      <div class="heading">${escapeHtml(receiptHeader)}</div>
       <div class="timings">${escapeHtml(timings)}</div>
     </div>
+    <div class="rule"></div>
+    <div class="token-section">
+      <div class="token-label">TOKEN NO</div>
+      <div class="token-num">${escapeHtml(String(entry.dailyTokenNumber))}</div>
+    </div>
+    <div class="rule"></div>
     <div class="details">
-      <div class="row">
-        <div class="label-col label-split"><span>DATE</span><span>:</span></div>
-        <div class="val-col date-val">${escapeHtml(formattedDateTime)}</div>
-      </div>
-      <div class="row">
-        <div class="label-col">VEH NO:</div>
+      <div class="row row-veh">
+        <div class="label-col">VEH NO</div>
         <div class="val-col veh-val">${escapeHtml(entry.vehicleRegistration)}</div>
       </div>
       <div class="row">
-        <div class="label-col">AMOUNT :</div>
-        <div class="val-col amount-val">${escapeHtml(formattedAmount)}</div>
+        <div class="label-col">VEHICLE TYPE</div>
+        <div class="val-col">${escapeHtml(vehicleTypeLabel)}</div>
       </div>
+      <div class="row">
+        <div class="label-col">DATE</div>
+        <div class="val-col">${escapeHtml(formattedDate)}</div>
+      </div>
+      <div class="row">
+        <div class="label-col">TIME</div>
+        <div class="val-col">${escapeHtml(formattedTime)}</div>
+      </div>
+      ${
+        showCharges
+          ? `<div class="row">
+        <div class="label-col">PARKING CHARGES</div>
+        <div class="val-col amount-val">${escapeHtml(formattedAmount)}</div>
+      </div>`
+          : ''
+      }
     </div>
     <div class="rule"></div>
-    <div class="token-row">
-      <span class="token-label">TOKEN NO:</span>
-      <span class="token-num">${escapeHtml(String(entry.dailyTokenNumber))}</span>
-    </div>
-    <div class="rule"></div>
-    <div class="footer-line-wrap">
-      <span class="footer-rule"></span>
-      <span class="thanks">Thankyou For parking</span>
-      <span class="footer-rule"></span>
+    <div class="footer-wrap">
+      <span class="thanks">${escapeHtml(receiptFooter)}</span>
     </div>
   </div>
 </body>
@@ -521,7 +552,7 @@ async function executeSingleBrowserPrint(entry: ParkingEntry, settings: ParkingS
   const iframe = document.createElement('iframe');
   iframe.id = 'syt-print-frame';
   iframe.setAttribute('aria-hidden', 'true');
-  iframe.style.cssText = `position:fixed;left:-9999px;top:0;width:${pageWidthMm}mm;height:220mm;border:0;opacity:0;pointer-events:none;`;
+  iframe.style.cssText = `position:fixed;left:-9999px;top:0;width:${pageWidthMm}mm;height:200mm;border:0;opacity:0;pointer-events:none;`;
   document.body.appendChild(iframe);
 
   const iframeWin = iframe.contentWindow;
@@ -532,39 +563,32 @@ async function executeSingleBrowserPrint(entry: ParkingEntry, settings: ParkingS
   }
 
   iframeDoc.open();
-  iframeDoc.write(buildIsolatedReceiptHtml(entry, settings, 100));
+  iframeDoc.write(buildIsolatedReceiptHtml(entry, settings, 96));
   iframeDoc.close();
 
-  // Wait for layout & fonts inside the isolated frame before measuring height
-  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-  if (iframeDoc.fonts?.ready) {
-    await Promise.race([
-      iframeDoc.fonts.ready.then(() => undefined).catch(() => undefined),
-      new Promise<void>((resolve) => setTimeout(resolve, 120)),
-    ]);
-  }
-  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-
+  // Receipt uses instant system fonts (Arial / Georgia) — force synchronous layout measurement immediately
   const receiptBox = iframeDoc.getElementById('syt-receipt-box');
   const pxHeight = receiptBox ? receiptBox.getBoundingClientRect().height || receiptBox.scrollHeight || 0 : 0;
-  // Minimum Portrait height must exceed pageWidthMm (e.g. >= 98mm for 80mm width) so Chrome never auto-flips to Landscape
-  const minPortraitHeightMm = pageWidthMm + 18;
+  // Keep Portrait height slightly > width (e.g. >= 86mm for 80mm width) so Chrome stays Portrait and never feeds the full roll
+  const minPortraitHeightMm = pageWidthMm + 6;
   const contentHeightMm =
     pxHeight > 0
-      ? Math.max(minPortraitHeightMm, Math.min(220, Math.ceil((pxHeight * 25.4) / 96) + 4))
-      : Math.max(minPortraitHeightMm, 100);
+      ? Math.max(minPortraitHeightMm, Math.min(210, Math.ceil((pxHeight * 25.4) / 96) + 4))
+      : Math.max(minPortraitHeightMm, 96);
 
   const pageStyleEl = iframeDoc.getElementById('syt-dynamic-page');
   if (pageStyleEl) {
-    pageStyleEl.textContent = `@page { size: ${pageWidthMm}mm ${contentHeightMm}mm; size: ${pageWidthMm}mm auto; margin: 0; }`;
+    pageStyleEl.textContent = `@page { size: ${pageWidthMm}mm ${contentHeightMm}mm; margin: 0; }`;
   }
 
-  // Commit the updated top-level @page rule before triggering print
+  // Commit the updated top-level @page rule in 1 animation frame before triggering print
   await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 
   await new Promise<void>((resolve, reject) => {
     let finished = false;
     let printTriggered = false;
+    let printStartedAt = 0;
+    let focusReleaseTimer: ReturnType<typeof setTimeout> | null = null;
     const mql = typeof iframeWin.matchMedia === 'function' ? iframeWin.matchMedia('print') : null;
 
     const cleanupFrameLater = () => {
@@ -579,9 +603,11 @@ async function executeSingleBrowserPrint(entry: ParkingEntry, settings: ParkingS
       if (finished) return;
       finished = true;
       iframeWin.removeEventListener('afterprint', done);
+      window.removeEventListener('focus', onParentFocus);
       if (mql && typeof mql.removeEventListener === 'function') {
         mql.removeEventListener('change', onMediaChange);
       }
+      if (focusReleaseTimer) clearTimeout(focusReleaseTimer);
       clearTimeout(fallbackTimer);
       cleanupFrameLater();
       resolve();
@@ -593,16 +619,26 @@ async function executeSingleBrowserPrint(entry: ParkingEntry, settings: ParkingS
       }
     };
 
+    const onParentFocus = () => {
+      if (!printTriggered || finished) return;
+      if (Date.now() - printStartedAt > 120) {
+        if (focusReleaseTimer) clearTimeout(focusReleaseTimer);
+        focusReleaseTimer = setTimeout(done, 250);
+      }
+    };
+
     iframeWin.addEventListener('afterprint', done, { once: true });
+    window.addEventListener('focus', onParentFocus);
     if (mql && typeof mql.addEventListener === 'function') {
       mql.addEventListener('change', onMediaChange);
     }
 
-    const fallbackTimer = setTimeout(done, 4000);
+    const fallbackTimer = setTimeout(done, 20000);
 
     try {
       if (!printTriggered) {
         printTriggered = true;
+        printStartedAt = Date.now();
         iframeWin.focus();
         iframeWin.print();
       }
@@ -610,9 +646,11 @@ async function executeSingleBrowserPrint(entry: ParkingEntry, settings: ParkingS
       if (!finished) {
         finished = true;
         iframeWin.removeEventListener('afterprint', done);
+        window.removeEventListener('focus', onParentFocus);
         if (mql && typeof mql.removeEventListener === 'function') {
           mql.removeEventListener('change', onMediaChange);
         }
+        if (focusReleaseTimer) clearTimeout(focusReleaseTimer);
         clearTimeout(fallbackTimer);
         iframe.remove();
         reject(err instanceof Error ? err : new Error('Browser printing failed.'));
@@ -644,6 +682,13 @@ export async function checkPrinterStatus(settings: ParkingSettings): Promise<{
   }
 
   if (settings.printerMode === 'local_bridge') {
+    if (isWebSerialConnected()) {
+      return {
+        ready: true,
+        mode: 'local_bridge',
+        statusText: 'USB Thermal Printer Connected (Direct ESC/POS)',
+      };
+    }
     try {
       const res = await fetch(`${LOCAL_BRIDGE_URL}/health`, {
         signal: AbortSignal.timeout(1500),
@@ -665,7 +710,7 @@ export async function checkPrinterStatus(settings: ParkingSettings): Promise<{
         return {
           ready: true,
           mode: 'local_bridge',
-          statusText: `Print Bridge Connected (${data.details || data.mode || 'Ready'})`,
+          statusText: `Direct Print Ready (${data.details || data.mode || 'Bridge'})`,
         };
       }
       return {
@@ -677,7 +722,7 @@ export async function checkPrinterStatus(settings: ParkingSettings): Promise<{
       return {
         ready: false,
         mode: 'local_bridge',
-        statusText: 'Local Print Bridge Offline (start print-bridge)',
+        statusText: 'Direct Printer Offline (Start Print Bridge or Connect USB)',
       };
     }
   }
@@ -721,7 +766,7 @@ export async function checkPrinterStatus(settings: ParkingSettings): Promise<{
   return {
     ready: true,
     mode: 'browser_auto',
-    statusText: 'Browser Print Ready (use Chrome --kiosk-printing for silent cut)',
+    statusText: 'Browser Print Ready (Opens Printer Dialog)',
   };
 }
 
@@ -749,6 +794,13 @@ export async function triggerReceiptPrint(
 
     if (settings.printerMode === 'local_bridge') {
       const commands = buildEscPosReceiptCommands(entry, settings);
+      if (isWebSerialConnected()) {
+        await sendToWebSerial(commands);
+        if (!isManualReprint) {
+          markAutoPrinted(entry.clientEntryId);
+        }
+        return 'web_serial';
+      }
       await sendToLocalBridge(entry, settings, commands, isManualReprint);
       if (!isManualReprint) {
         markAutoPrinted(entry.clientEntryId);
@@ -774,7 +826,7 @@ export async function triggerReceiptPrint(
       return 'qz_tray';
     }
 
-    // Mark printed before browser print so overlapping events cannot re-trigger
+    // Kiosk silent print only (requires Chrome/Edge launched with --kiosk-printing)
     if (!isManualReprint) {
       markAutoPrinted(entry.clientEntryId);
     }
@@ -785,3 +837,82 @@ export async function triggerReceiptPrint(
     printLockActive = false;
   }
 }
+
+export function escapeReportHtml(value: string | number): string {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export async function printA4ReportHtml(title: string, bodyHtml: string): Promise<void> {
+  if (typeof document === 'undefined') return;
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.right = '0';
+  iframe.style.bottom = '0';
+  iframe.style.width = '0';
+  iframe.style.height = '0';
+  iframe.style.border = '0';
+  iframe.setAttribute('aria-hidden', 'true');
+  document.body.appendChild(iframe);
+
+  const doc = iframe.contentDocument || iframe.contentWindow?.document;
+  if (!doc || !iframe.contentWindow) {
+    iframe.remove();
+    throw new Error('Report printing is unavailable in this browser.');
+  }
+
+  doc.open();
+  doc.write(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeReportHtml(title)}</title>
+  <style>
+    @page { size: A4 portrait; margin: 14mm; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: Arial, Helvetica, sans-serif;
+      color: #0b192c;
+      background: #ffffff;
+      margin: 0;
+      padding: 0;
+      font-size: 12px;
+      line-height: 1.4;
+    }
+    .hdr { border-bottom: 2px solid #0b192c; padding-bottom: 10px; margin-bottom: 14px; }
+    .hdr h1 { margin: 0; font-size: 20px; text-transform: uppercase; letter-spacing: 0.02em; }
+    .hdr p { margin: 4px 0 0; font-size: 11px; color: #475569; }
+    .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+    .kpi { border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px 10px; }
+    .kpi-label { font-size: 10px; text-transform: uppercase; color: #64748b; font-weight: 700; }
+    .kpi-val { font-size: 16px; font-weight: 800; margin-top: 3px; font-variant-numeric: tabular-nums; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+    th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; font-size: 11px; }
+    th { background: #f8fafc; font-weight: 700; text-transform: uppercase; font-size: 10px; color: #334155; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
+    .foot { margin-top: 14px; font-size: 10px; color: #64748b; text-align: right; }
+  </style>
+</head>
+<body>${bodyHtml}</body>
+</html>`);
+  doc.close();
+
+  await new Promise<void>((resolve) => {
+    setTimeout(() => {
+      try {
+        iframe.contentWindow?.focus();
+        iframe.contentWindow?.print();
+      } finally {
+        setTimeout(() => {
+          iframe.remove();
+          resolve();
+        }, 600);
+      }
+    }, 150);
+  });
+}
+

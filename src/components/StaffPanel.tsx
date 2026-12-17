@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -20,8 +20,9 @@ import type {
   EntryModificationRecord,
   ParkingEntry,
   ParkingSettings,
-  StaffDepartment,
+  VehicleType,
 } from '../types/parking';
+import { useFirebaseSync } from '../services/firebaseSync';
 import {
   deleteStaffEntry,
   editStaffEntry,
@@ -40,16 +41,25 @@ import {
   saveCachedEntriesFromServer,
   syncTokenWatermarkOffline,
 } from '../services/offlineStore';
-import { subscribeRealtimeEvents } from '../services/realtime';
-import { formatPkr, formatPktShortTime, formatServiceTimings } from '../utils/pktTime';
+import { isRealtimeConnected, subscribeRealtimeEvents } from '../services/realtime';
+import { formatPkr, formatPktShortTime, formatServiceTimings, getPktDateStr } from '../utils/pktTime';
 import { PktClock } from './PktClock';
 import { PWAInstallButton } from './PWAInstallButton';
 import { VehicleEntryScreen } from './VehicleEntryScreen';
 import { EntryModHistoryModal } from './staff/EntryModHistoryModal';
-import { StaffHistoryView } from './staff/StaffHistoryView';
-import { StaffReportsView } from './staff/StaffReportsView';
-import { StaffActivityView } from './staff/StaffActivityView';
-import { StaffTeamView } from './staff/StaffTeamView';
+
+const StaffHistoryView = lazy(() =>
+  import('./staff/StaffHistoryView').then((mod) => ({ default: mod.StaffHistoryView }))
+);
+const StaffReportsView = lazy(() =>
+  import('./staff/StaffReportsView').then((mod) => ({ default: mod.StaffReportsView }))
+);
+const StaffActivityView = lazy(() =>
+  import('./staff/StaffActivityView').then((mod) => ({ default: mod.StaffActivityView }))
+);
+const StaffTeamView = lazy(() =>
+  import('./staff/StaffTeamView').then((mod) => ({ default: mod.StaffTeamView }))
+);
 
 interface StaffPanelProps {
   user: AuthUser;
@@ -70,9 +80,26 @@ export const StaffPanel: React.FC<StaffPanelProps> = ({
   onSessionUpgraded,
   onLogout,
 }) => {
-  const dept: StaffDepartment = user.department === 'motorcycle' ? 'motorcycle' : 'car';
-  const isCar = dept === 'car';
-  const deptLabel = isCar ? 'Car' : 'Motorcycle';
+  const {
+    cloudStatus,
+    cloudEntries,
+    carCounterValue,
+    motorcycleCounterValue,
+    mirrorSyncedEntryToCloud,
+    mirrorEntryUpdateToCloud,
+    cloudRole,
+  } = useFirebaseSync();
+  const isBoth = user.department === 'both';
+  const [activeEntryType, setActiveEntryType] = useState<VehicleType>(() =>
+    user.department === 'motorcycle' ? 'motorcycle' : 'car'
+  );
+  const effectiveEntryType: VehicleType = isBoth
+    ? activeEntryType
+    : user.department === 'motorcycle'
+    ? 'motorcycle'
+    : 'car';
+  const isCar = effectiveEntryType === 'car';
+  const deptLabel = isBoth ? 'All Vehicles' : isCar ? 'Car' : 'Motorcycle';
   const perms = user.permissions;
 
   const canViewDashboard = perms.viewDashboard;
@@ -142,7 +169,10 @@ export const StaffPanel: React.FC<StaffPanelProps> = ({
   const [view, setView] = useState<StaffView>(() => allowedTabs[0]?.id || 'dashboard');
   const [deptCount, setDeptCount] = useState(0);
   const [deptRevenue, setDeptRevenue] = useState(0);
-  const [lastAssignedToken, setLastAssignedToken] = useState(0);
+  const [carCount, setCarCount] = useState(0);
+  const [motoCount, setMotoCount] = useState(0);
+  const [carLastToken, setCarLastToken] = useState(0);
+  const [motoLastToken, setMotoLastToken] = useState(0);
   const [recentEntries, setRecentEntries] = useState<ParkingEntry[]>([]);
   const [pendingCount, setPendingCount] = useState(0);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
@@ -155,6 +185,31 @@ export const StaffPanel: React.FC<StaffPanelProps> = ({
 
   const syncingRef = useRef(false);
   const syncMsgTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const deletedClientIdsRef = useRef<Set<string>>(new Set());
+  const seenRecentIdsRef = useRef<Set<string>>(new Set());
+  const [pktDate, setPktDate] = useState<string>(() => getPktDateStr());
+  const lastKnownPktDateRef = useRef<string>(getPktDateStr());
+  const cloudEntriesRef = useRef(cloudEntries);
+  const carCounterRef = useRef(carCounterValue);
+  const motoCounterRef = useRef(motorcycleCounterValue);
+  cloudEntriesRef.current = cloudEntries;
+  carCounterRef.current = carCounterValue;
+  motoCounterRef.current = motorcycleCounterValue;
+
+  const cloudEntriesSig = useMemo(
+    () =>
+      cloudEntries
+        .map(
+          (e) =>
+            `${e.clientEntryId}:${e.vehicleRegistration}:${e.vehicleType}:${e.parkingAmount}:${Boolean(
+              e.isDeleted
+            )}:${Number(e.editCount || 0)}`
+        )
+        .join('|'),
+    [cloudEntries]
+  );
+  const prevCloudSigRef = useRef(cloudEntriesSig);
 
   // Keep active tab synced whenever Owner updates permissions live
   useEffect(() => {
@@ -168,11 +223,15 @@ export const StaffPanel: React.FC<StaffPanelProps> = ({
       if (syncMsgTimerRef.current) {
         clearTimeout(syncMsgTimerRef.current);
       }
+      if (refreshDebounceRef.current) {
+        clearTimeout(refreshDebounceRef.current);
+      }
     };
   }, []);
 
   const refreshData = useCallback(async () => {
-    const offlineSummary = await getOfflineTodaySummary(dept);
+    const deptScope = user.department || 'car';
+    const offlineSummary = await getOfflineTodaySummary(deptScope);
     setPendingCount(offlineSummary.pendingCount);
 
     if ((canViewDashboard || canAddEntry) && isOnline && (!isOfflineSession || Boolean(getAuthToken()))) {
@@ -182,27 +241,86 @@ export const StaffPanel: React.FC<StaffPanelProps> = ({
 
         const pending = await getPendingOfflineEntries();
         const todayPending = pending.filter(
-          (p) => p.entryPktDate === res.pktDate && p.vehicleType === dept
+          (p) =>
+            p.entryPktDate === res.pktDate &&
+            (deptScope === 'both' || p.vehicleType === deptScope)
         );
-        if (res.lastAssignedToken === 0 && todayPending.length === 0) {
-          await resetTokenWatermarkIfServerEmpty(res.pktDate);
+        const pendingCar = todayPending.filter((p) => p.vehicleType === 'car');
+        const pendingMoto = todayPending.filter((p) => p.vehicleType === 'motorcycle');
+
+        const serverCarToken = res.carLastAssignedToken ?? (isCar ? res.lastAssignedToken : 0);
+        const serverMotoToken = res.motorcycleLastAssignedToken ?? (!isCar ? res.lastAssignedToken : 0);
+
+        if (serverCarToken === 0 && pendingCar.length === 0) {
+          await resetTokenWatermarkIfServerEmpty(res.pktDate, 'car');
         } else {
-          await syncTokenWatermarkOffline(res.pktDate, res.lastAssignedToken);
+          await syncTokenWatermarkOffline(res.pktDate, serverCarToken, 'car');
         }
 
-        const serverDeptCount = isCar ? res.carCount : res.motorcycleCount;
-        const serverDeptRev = isCar ? res.carRevenue : res.motorcycleRevenue;
-        const pendingRev = todayPending.reduce((s, e) => s + Number(e.parkingAmount || 0), 0);
-        const pendingMaxToken = todayPending.reduce((m, e) => Math.max(m, e.dailyTokenNumber), 0);
+        if (serverMotoToken === 0 && pendingMoto.length === 0) {
+          await resetTokenWatermarkIfServerEmpty(res.pktDate, 'motorcycle');
+        } else {
+          await syncTokenWatermarkOffline(res.pktDate, serverMotoToken, 'motorcycle');
+        }
 
-        const merged = [...todayPending, ...res.recentEntries]
-          .filter((e) => e.vehicleType === dept)
+        const totalCarCount = res.carCount + pendingCar.length;
+        const totalMotoCount = res.motorcycleCount + pendingMoto.length;
+        const pendingCarMax = pendingCar.reduce((m, e) => Math.max(m, e.dailyTokenNumber), 0);
+        const pendingMotoMax = pendingMoto.reduce((m, e) => Math.max(m, e.dailyTokenNumber), 0);
+
+        const serverDeptCount = isBoth
+          ? res.carCount + res.motorcycleCount
+          : isCar
+          ? res.carCount
+          : res.motorcycleCount;
+        const serverDeptRev = isBoth
+          ? res.carRevenue + res.motorcycleRevenue
+          : isCar
+          ? res.carRevenue
+          : res.motorcycleRevenue;
+        const pendingRev = todayPending.reduce((s, e) => s + Number(e.parkingAmount || 0), 0);
+
+        const serverById = new Map<string, ParkingEntry>();
+        for (const item of res.recentEntries) {
+          serverById.set(item.clientEntryId, item);
+        }
+        const deletedIds = new Set(deletedClientIdsRef.current);
+        for (const e of cloudEntriesRef.current) {
+          if (e.isDeleted) {
+            const srv = serverById.get(e.clientEntryId);
+            if (!srv || Number(e.editCount || 0) >= Number(srv.editCount || 0)) {
+              deletedIds.add(e.clientEntryId);
+            }
+          }
+        }
+
+        const todayCloud = cloudEntriesRef.current.filter(
+          (e) =>
+            !e.isDeleted &&
+            !deletedIds.has(e.clientEntryId) &&
+            e.entryPktDate === res.pktDate &&
+            (deptScope === 'both' || e.vehicleType === deptScope)
+        );
+        const byId = new Map<string, ParkingEntry>();
+        for (const item of [...todayPending, ...res.recentEntries, ...todayCloud]) {
+          if (item.isDeleted || deletedIds.has(item.clientEntryId)) continue;
+          if (deptScope !== 'both' && item.vehicleType !== deptScope) continue;
+          const existing = byId.get(item.clientEntryId);
+          if (!existing || Number(item.editCount || 0) > Number(existing.editCount || 0)) {
+            byId.set(item.clientEntryId, item);
+          }
+        }
+        const merged = Array.from(byId.values())
           .sort((a, b) => b.entryDatetime.localeCompare(a.entryDatetime))
           .slice(0, 25);
 
+        seenRecentIdsRef.current = new Set(merged.map((m) => m.clientEntryId));
+        setCarCount(totalCarCount);
+        setMotoCount(totalMotoCount);
+        setCarLastToken(Math.max(serverCarToken, pendingCarMax, carCounterRef.current));
+        setMotoLastToken(Math.max(serverMotoToken, pendingMotoMax, motoCounterRef.current));
         setDeptCount(serverDeptCount + todayPending.length);
         setDeptRevenue((res.financialAllowed ? serverDeptRev : 0) + (canViewFinancial ? pendingRev : 0));
-        setLastAssignedToken(Math.max(res.lastAssignedToken, pendingMaxToken));
         setRecentEntries(merged);
         return;
       } catch {
@@ -210,13 +328,42 @@ export const StaffPanel: React.FC<StaffPanelProps> = ({
       }
     }
 
-    const offCount = isCar ? offlineSummary.carCount : offlineSummary.motorcycleCount;
-    const offRev = isCar ? offlineSummary.carRevenue : offlineSummary.motorcycleRevenue;
+    const offCount = isBoth
+      ? offlineSummary.carCount + offlineSummary.motorcycleCount
+      : isCar
+      ? offlineSummary.carCount
+      : offlineSummary.motorcycleCount;
+    const offRev = isBoth
+      ? offlineSummary.carRevenue + offlineSummary.motorcycleRevenue
+      : isCar
+      ? offlineSummary.carRevenue
+      : offlineSummary.motorcycleRevenue;
+    const offCarLatest = offlineSummary.recentEntries
+      .filter((e) => e.vehicleType === 'car')
+      .reduce((m, e) => Math.max(m, e.dailyTokenNumber), 0);
+    const offMotoLatest = offlineSummary.recentEntries
+      .filter((e) => e.vehicleType === 'motorcycle')
+      .reduce((m, e) => Math.max(m, e.dailyTokenNumber), 0);
+
+    setCarCount(offlineSummary.carCount);
+    setMotoCount(offlineSummary.motorcycleCount);
+    setCarLastToken(Math.max(offCarLatest, carCounterRef.current));
+    setMotoLastToken(Math.max(offMotoLatest, motoCounterRef.current));
     setDeptCount(offCount);
     setDeptRevenue(canViewFinancial ? offRev : 0);
-    setLastAssignedToken(offlineSummary.recentEntries[0]?.dailyTokenNumber || offCount);
-    setRecentEntries(offlineSummary.recentEntries.filter((e) => e.vehicleType === dept));
-  }, [dept, isCar, canViewDashboard, canAddEntry, canViewFinancial, isOnline, isOfflineSession]);
+    setRecentEntries(
+      offlineSummary.recentEntries.filter((e) => deptScope === 'both' || e.vehicleType === deptScope)
+    );
+  }, [
+    user.department,
+    isBoth,
+    isCar,
+    canViewDashboard,
+    canAddEntry,
+    canViewFinancial,
+    isOnline,
+    isOfflineSession,
+  ]);
 
   const handleSync = useCallback(async () => {
     if (!isOnline || syncingRef.current) return;
@@ -240,6 +387,11 @@ export const StaffPanel: React.FC<StaffPanelProps> = ({
       const result = await syncPendingOfflineEntries();
       setPendingCount(result.remainingCount);
       if (result.syncedCount > 0 || result.reconciledCount > 0) {
+        if (cloudRole === 'admin' || cloudRole === 'operator') {
+          for (const syncedEntry of result.entries || []) {
+            void mirrorSyncedEntryToCloud(syncedEntry).catch(() => {});
+          }
+        }
         const msg =
           result.reconciledCount > 0
             ? `Synced ${result.syncedCount + result.reconciledCount} offline entries (${result.reconciledCount} token numbers reconciled).`
@@ -255,7 +407,7 @@ export const StaffPanel: React.FC<StaffPanelProps> = ({
       syncingRef.current = false;
       setSyncing(false);
     }
-  }, [isOnline, isOfflineSession, onSessionUpgraded, refreshData]);
+  }, [isOnline, isOfflineSession, onSessionUpgraded, refreshData, cloudRole, mirrorSyncedEntryToCloud]);
 
   useEffect(() => {
     void refreshData();
@@ -268,50 +420,229 @@ export const StaffPanel: React.FC<StaffPanelProps> = ({
   }, [isOnline, handleSync]);
 
   useEffect(() => {
-    return subscribeRealtimeEvents((evt) => {
-      if (evt.type === 'data_cleared') {
-        void clearSyncedOfflineCache().then(() => refreshData());
-      } else if (
-        evt.type === 'entry_created' ||
-        evt.type === 'entry_updated' ||
-        evt.type === 'entry_deleted' ||
-        evt.type === 'entries_synced' ||
-        evt.type === 'permissions_updated'
-      ) {
-        void refreshData();
-      }
-    });
-  }, [refreshData]);
+    if (prevCloudSigRef.current === cloudEntriesSig) return;
+    prevCloudSigRef.current = cloudEntriesSig;
+    if (refreshDebounceRef.current) clearTimeout(refreshDebounceRef.current);
+    refreshDebounceRef.current = setTimeout(() => {
+      refreshDebounceRef.current = null;
+      void refreshData();
+    }, 120);
+  }, [cloudEntriesSig, refreshData]);
 
   useEffect(() => {
-    if (!isOnline) return;
+    const scheduleCoalescedRefresh = () => {
+      if (refreshDebounceRef.current) clearTimeout(refreshDebounceRef.current);
+      refreshDebounceRef.current = setTimeout(() => {
+        refreshDebounceRef.current = null;
+        void refreshData();
+      }, 150);
+    };
+
+    const deptScope = user.department || 'car';
+    return subscribeRealtimeEvents((evt) => {
+      if (evt.type === 'data_cleared') {
+        deletedClientIdsRef.current.clear();
+        seenRecentIdsRef.current.clear();
+        setRecentEntries([]);
+        void clearSyncedOfflineCache().then(() => refreshData());
+      } else if (evt.type === 'day_rollover') {
+        const nextPkt = evt.pktDate || getPktDateStr();
+        lastKnownPktDateRef.current = nextPkt;
+        setPktDate(nextPkt);
+        seenRecentIdsRef.current.clear();
+        setCarCount(0);
+        setMotoCount(0);
+        setDeptCount(0);
+        setDeptRevenue(0);
+        setCarLastToken(0);
+        setMotoLastToken(0);
+        setRecentEntries([]);
+        void refreshData();
+      } else if (evt.type === 'entry_created' && evt.entry) {
+        const incoming = evt.entry;
+        if (incoming.entryPktDate && incoming.entryPktDate !== lastKnownPktDateRef.current) {
+          scheduleCoalescedRefresh();
+          return;
+        }
+        deletedClientIdsRef.current.delete(incoming.clientEntryId);
+        if (
+          (deptScope === 'both' || incoming.vehicleType === deptScope) &&
+          !seenRecentIdsRef.current.has(incoming.clientEntryId)
+        ) {
+          seenRecentIdsRef.current.add(incoming.clientEntryId);
+          setDeptCount((c) => c + 1);
+          if (incoming.vehicleType === 'car') {
+            setCarCount((c) => c + 1);
+            setCarLastToken((t) => Math.max(t, incoming.dailyTokenNumber));
+          } else {
+            setMotoCount((c) => c + 1);
+            setMotoLastToken((t) => Math.max(t, incoming.dailyTokenNumber));
+          }
+          if (canViewFinancial) {
+            setDeptRevenue((r) => r + Number(incoming.parkingAmount || 0));
+          }
+          setRecentEntries((prev) => {
+            if (prev.some((p) => p.clientEntryId === incoming.clientEntryId)) return prev;
+            return [incoming, ...prev].slice(0, 25);
+          });
+        }
+        scheduleCoalescedRefresh();
+      } else if (evt.type === 'entry_updated') {
+        if (evt.entry) {
+          const updated = evt.entry;
+          if (!updated.isDeleted) {
+            deletedClientIdsRef.current.delete(updated.clientEntryId);
+            if (deptScope === 'both' || updated.vehicleType === deptScope) {
+              setRecentEntries((prev) =>
+                prev.map((p) => (p.clientEntryId === updated.clientEntryId ? { ...p, ...updated } : p))
+              );
+            }
+          }
+        }
+        scheduleCoalescedRefresh();
+      } else if (evt.type === 'entry_deleted') {
+        if (evt.entry?.clientEntryId) {
+          deletedClientIdsRef.current.add(evt.entry.clientEntryId);
+          seenRecentIdsRef.current.delete(evt.entry.clientEntryId);
+        }
+        setRecentEntries((prev) =>
+          prev.filter((p) => {
+            if (evt.entry?.clientEntryId && p.clientEntryId === evt.entry.clientEntryId) return false;
+            if (evt.entryId && p.id === evt.entryId) return false;
+            return true;
+          })
+        );
+        scheduleCoalescedRefresh();
+      } else if (evt.type === 'entries_synced' || evt.type === 'permissions_updated') {
+        scheduleCoalescedRefresh();
+      }
+    });
+  }, [refreshData, user.department, canViewFinancial]);
+
+  useEffect(() => {
+    const PKT_FIXED_OFFSET_MS = 5 * 60 * 60 * 1000;
+    const msUntilMidnight = () => {
+      const nowMs = Date.now();
+      const pktDayIndex = Math.floor((nowMs + PKT_FIXED_OFFSET_MS) / 86400000);
+      const nextMidnightUtcMs = (pktDayIndex + 1) * 86400000 - PKT_FIXED_OFFSET_MS;
+      return Math.max(250, nextMidnightUtcMs - nowMs + 200);
+    };
+
+    const checkDateRollover = () => {
+      const nextPkt = getPktDateStr();
+      if (nextPkt !== lastKnownPktDateRef.current) {
+        lastKnownPktDateRef.current = nextPkt;
+        setPktDate(nextPkt);
+        seenRecentIdsRef.current.clear();
+        setCarCount(0);
+        setMotoCount(0);
+        setDeptCount(0);
+        setDeptRevenue(0);
+        setCarLastToken(0);
+        setMotoLastToken(0);
+        setRecentEntries([]);
+        void refreshData();
+      }
+    };
+
+    let midnightTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleMidnight = () => {
+      if (midnightTimer) clearTimeout(midnightTimer);
+      midnightTimer = setTimeout(() => {
+        checkDateRollover();
+        scheduleMidnight();
+      }, msUntilMidnight());
+    };
+    scheduleMidnight();
+
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
-        void handleSync();
+        checkDateRollover();
+        if (isOnline) {
+          void handleSync();
+        }
       }
     };
     window.addEventListener('focus', onVisible);
     document.addEventListener('visibilitychange', onVisible);
     const interval = setInterval(() => {
-      if (document.visibilityState === 'visible') {
+      checkDateRollover();
+      if (isOnline && document.visibilityState === 'visible' && !isRealtimeConnected()) {
         void refreshData();
       }
-    }, 15000);
+    }, 4000);
     return () => {
+      if (midnightTimer) clearTimeout(midnightTimer);
       window.removeEventListener('focus', onVisible);
       document.removeEventListener('visibilitychange', onVisible);
       clearInterval(interval);
     };
   }, [isOnline, handleSync, refreshData]);
 
-  const handleEntryCreated = (entry: ParkingEntry) => {
-    if (entry.vehicleType !== dept) return;
-    setDeptCount((c) => c + 1);
-    if (canViewFinancial) {
-      setDeptRevenue((r) => r + Number(entry.parkingAmount || 0));
+  // Also ensure cloudEntries arriving via Firestore onSnapshot render instantaneously and respect deletes/edits
+  const displayRecentEntries = useMemo(() => {
+    const deptScope = user.department || 'car';
+    const map = new Map<string, ParkingEntry>();
+    const cloudDeletedIds = new Set<string>(deletedClientIdsRef.current);
+
+    for (const e of recentEntries) {
+      if (!e.isDeleted && e.entryPktDate === pktDate && (deptScope === 'both' || e.vehicleType === deptScope)) {
+        map.set(e.clientEntryId, e);
+      } else if (e.isDeleted) {
+        cloudDeletedIds.add(e.clientEntryId);
+      }
     }
-    setLastAssignedToken((prev) => Math.max(prev, entry.dailyTokenNumber));
-    setRecentEntries((prev) => [entry, ...prev].slice(0, 25));
+
+    for (const e of cloudEntries) {
+      if (e.isDeleted) {
+        const local = map.get(e.clientEntryId);
+        if (!local || Number(e.editCount || 0) >= Number(local.editCount || 0)) {
+          cloudDeletedIds.add(e.clientEntryId);
+          map.delete(e.clientEntryId);
+        }
+        continue;
+      }
+      if (
+        !cloudDeletedIds.has(e.clientEntryId) &&
+        e.entryPktDate === pktDate &&
+        (deptScope === 'both' || e.vehicleType === deptScope)
+      ) {
+        const existing = map.get(e.clientEntryId);
+        if (!existing || Number(e.editCount || 0) > Number(existing.editCount || 0)) {
+          map.set(e.clientEntryId, existing ? { ...existing, ...e } : e);
+        }
+      }
+    }
+
+    return Array.from(map.values())
+      .filter((e) => !e.isDeleted && e.entryPktDate === pktDate && !cloudDeletedIds.has(e.clientEntryId))
+      .sort((a, b) => b.entryDatetime.localeCompare(a.entryDatetime))
+      .slice(0, 25);
+  }, [recentEntries, cloudEntries, user.department, pktDate]);
+
+  const handleEntryCreated = (entry: ParkingEntry) => {
+    if (!isBoth && entry.vehicleType !== effectiveEntryType) return;
+    deletedClientIdsRef.current.delete(entry.clientEntryId);
+    if (!seenRecentIdsRef.current.has(entry.clientEntryId)) {
+      seenRecentIdsRef.current.add(entry.clientEntryId);
+      setDeptCount((c) => c + 1);
+      if (entry.vehicleType === 'car') {
+        setCarCount((c) => c + 1);
+        setCarLastToken((t) => Math.max(t, entry.dailyTokenNumber));
+      } else {
+        setMotoCount((c) => c + 1);
+        setMotoLastToken((t) => Math.max(t, entry.dailyTokenNumber));
+      }
+      if (canViewFinancial) {
+        setDeptRevenue((r) => r + Number(entry.parkingAmount || 0));
+      }
+    }
+    setRecentEntries((prev) => {
+      if (prev.some((p) => p.clientEntryId === entry.clientEntryId)) {
+        return prev;
+      }
+      return [entry, ...prev].slice(0, 25);
+    });
     if (entry.syncStatus === 'pending_offline') {
       setPendingCount((p) => p + 1);
     }
@@ -386,14 +717,18 @@ export const StaffPanel: React.FC<StaffPanelProps> = ({
             )}
 
             <div
-              className={`inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-md border whitespace-nowrap shrink-0 ${
-                isOnline
+              className={`inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-md border whitespace-nowrap shrink-0 ${
+                cloudStatus === 'ONLINE'
                   ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                  : cloudStatus === 'SYNCHRONIZING'
+                  ? 'border-sky-400/30 bg-sky-500/10 text-sky-200'
+                  : cloudStatus === 'SYNC ERROR'
+                  ? 'border-red-400/40 bg-red-500/15 text-red-200'
                   : 'border-amber-500/40 bg-amber-500/15 text-amber-300'
               }`}
             >
               {isOnline ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
-              <span>{isOnline ? 'Online' : 'Offline'}</span>
+              <span>{cloudStatus}</span>
             </div>
 
             <PWAInstallButton variant="dark" />
@@ -451,13 +786,13 @@ export const StaffPanel: React.FC<StaffPanelProps> = ({
         </main>
       ) : view === 'entry' && canAddEntry ? (
         <VehicleEntryScreen
-          vehicleType={dept}
+          vehicleType={effectiveEntryType}
           user={user}
           settings={settings}
           isOnline={isOnline}
-          todayTypeCount={deptCount}
-          lastAssignedToken={lastAssignedToken}
-          recentEntries={recentEntries}
+          todayTypeCount={isCar ? carCount : motoCount}
+          lastAssignedToken={isCar ? carLastToken : motoLastToken}
+          recentEntries={displayRecentEntries}
           onBack={() =>
             canViewDashboard
               ? setView('dashboard')
@@ -465,15 +800,24 @@ export const StaffPanel: React.FC<StaffPanelProps> = ({
           }
           onEntryCreated={handleEntryCreated}
           onTriggerBackgroundSync={handleSync}
+          onSwitchVehicleType={isBoth ? setActiveEntryType : undefined}
         />
       ) : view === 'history' && canViewHistory ? (
-        <StaffHistoryView user={user} settings={settings} />
+        <Suspense fallback={<div className="max-w-6xl w-full mx-auto px-6 py-10 text-sm text-slate-500">Loading History...</div>}>
+          <StaffHistoryView user={user} settings={settings} />
+        </Suspense>
       ) : view === 'reports' && canViewAnyReport ? (
-        <StaffReportsView user={user} />
+        <Suspense fallback={<div className="max-w-6xl w-full mx-auto px-6 py-10 text-sm text-slate-500">Loading Reports...</div>}>
+          <StaffReportsView user={user} />
+        </Suspense>
       ) : view === 'activity' && canViewActivity ? (
-        <StaffActivityView user={user} />
+        <Suspense fallback={<div className="max-w-6xl w-full mx-auto px-6 py-10 text-sm text-slate-500">Loading Activity Logs...</div>}>
+          <StaffActivityView user={user} />
+        </Suspense>
       ) : view === 'team' && canManageTeam ? (
-        <StaffTeamView user={user} />
+        <Suspense fallback={<div className="max-w-6xl w-full mx-auto px-6 py-10 text-sm text-slate-500">Loading Staff Team...</div>}>
+          <StaffTeamView user={user} />
+        </Suspense>
       ) : (
         <main className="max-w-6xl w-full mx-auto px-6 py-8 space-y-8">
           {/* Staff Welcome & Live PKT Clock Bar */}
@@ -502,35 +846,88 @@ export const StaffPanel: React.FC<StaffPanelProps> = ({
           {/* Assigned Department Launch Card + Summary KPI Cards */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
             {canAddEntry ? (
-              <button
-                type="button"
-                onClick={() => setView('entry')}
-                className="lg:col-span-6 group text-left bg-[#0B192C] hover:bg-[#11243E] text-white rounded-xl p-7 border border-[#C89B3C]/40 transition-colors cursor-pointer flex flex-col justify-between"
-              >
-                <div className="flex items-center justify-between">
-                  <div className="w-12 h-12 rounded-xl bg-[#C89B3C]/15 border border-[#C89B3C]/40 flex items-center justify-center">
-                    {isCar ? (
-                      <Car className="w-6 h-6 text-[#E8C56E]" />
-                    ) : (
-                      <Bike className="w-6 h-6 text-[#E8C56E]" />
+              isBoth ? (
+                <div className="lg:col-span-6 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveEntryType('car');
+                      setView('entry');
+                    }}
+                    className="group text-left bg-[#0B192C] hover:bg-[#11243E] text-white rounded-xl p-6 border border-[#C89B3C]/40 transition-colors cursor-pointer flex flex-col justify-between"
+                  >
+                    <div className="flex items-center justify-between">
+                      <Car className="w-7 h-7 text-[#E8C56E]" />
+                      {canViewFinancial && (
+                        <span className="font-mono text-sm font-bold text-[#E8C56E]">
+                          {formatPkr(settings.carRate)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-4">
+                      <h2 className="text-lg font-bold">Car IN GATE</h2>
+                      <p className="text-xs text-slate-300 mt-1">
+                        Today: {carCount} · Token #{carLastToken}
+                      </p>
+                    </div>
+                    <div className="mt-4 text-xs font-semibold text-[#E8C56E]">Open Car Gate &rarr;</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveEntryType('motorcycle');
+                      setView('entry');
+                    }}
+                    className="group text-left bg-[#0B192C] hover:bg-[#11243E] text-white rounded-xl p-6 border border-[#C89B3C]/40 transition-colors cursor-pointer flex flex-col justify-between"
+                  >
+                    <div className="flex items-center justify-between">
+                      <Bike className="w-7 h-7 text-[#E8C56E]" />
+                      {canViewFinancial && (
+                        <span className="font-mono text-sm font-bold text-[#E8C56E]">
+                          {formatPkr(settings.motorcycleRate)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-4">
+                      <h2 className="text-lg font-bold">Motorcycle IN GATE</h2>
+                      <p className="text-xs text-slate-300 mt-1">
+                        Today: {motoCount} · Token #{motoLastToken}
+                      </p>
+                    </div>
+                    <div className="mt-4 text-xs font-semibold text-[#E8C56E]">Open Bike Gate &rarr;</div>
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setView('entry')}
+                  className="lg:col-span-6 group text-left bg-[#0B192C] hover:bg-[#11243E] text-white rounded-xl p-7 border border-[#C89B3C]/40 transition-colors cursor-pointer flex flex-col justify-between"
+                >
+                  <div className="flex items-center justify-between">
+                    <div className="w-12 h-12 rounded-xl bg-[#C89B3C]/15 border border-[#C89B3C]/40 flex items-center justify-center">
+                      {isCar ? (
+                        <Car className="w-6 h-6 text-[#E8C56E]" />
+                      ) : (
+                        <Bike className="w-6 h-6 text-[#E8C56E]" />
+                      )}
+                    </div>
+                    {canViewFinancial && (
+                      <span className="font-mono text-lg font-bold text-[#E8C56E] tabular-nums">
+                        {formatPkr(deptRate)}
+                      </span>
                     )}
                   </div>
-                  {canViewFinancial && (
-                    <span className="font-mono text-lg font-bold text-[#E8C56E] tabular-nums">
-                      {formatPkr(deptRate)}
-                    </span>
-                  )}
-                </div>
-                <div className="mt-5">
-                  <h2 className="text-2xl font-bold">{deptLabel} Parking Entry</h2>
-                  <p className="text-sm text-slate-300 mt-1">
-                    Open single-step {deptLabel.toLowerCase()} entry screen. Type registration number and press ENTER.
-                  </p>
-                </div>
-                <div className="mt-5 text-xs font-semibold text-[#E8C56E] group-hover:translate-x-1 transition-transform">
-                  Open {deptLabel} Entry Terminal &rarr;
-                </div>
-              </button>
+                  <div className="mt-5">
+                    <h2 className="text-2xl font-bold">{deptLabel} Parking Entry</h2>
+                    <p className="text-sm text-slate-300 mt-1">
+                      Open single-step {deptLabel.toLowerCase()} entry screen. Type registration number and press ENTER.
+                    </p>
+                  </div>
+                  <div className="mt-5 text-xs font-semibold text-[#E8C56E] group-hover:translate-x-1 transition-transform">
+                    Open {deptLabel} Entry Terminal &rarr;
+                  </div>
+                </button>
+              )
             ) : (
               <div className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-7 flex flex-col justify-center">
                 <div className="flex items-center gap-2 text-sm font-bold text-[#0B192C]">
@@ -546,12 +943,26 @@ export const StaffPanel: React.FC<StaffPanelProps> = ({
 
             <div className={`lg:col-span-6 grid grid-cols-1 ${canViewFinancial ? 'sm:grid-cols-2' : ''} gap-5`}>
               <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col justify-between">
-                <div className="text-xs font-semibold text-slate-500">Today&apos;s {deptLabel}s Entered</div>
+                <div className="text-xs font-semibold text-slate-500">
+                  Today&apos;s {isBoth ? 'Total Vehicles' : `${deptLabel}s`} Entered
+                </div>
                 <div className="text-4xl font-extrabold text-[#0B192C] font-mono tabular-nums my-3">
                   {deptCount}
                 </div>
                 <div className="text-xs text-slate-500">
-                  Latest Token: <strong className="font-mono text-[#0B192C]">#{lastAssignedToken}</strong>
+                  {isBoth ? (
+                    <span>
+                      Car Token <strong className="font-mono text-[#0B192C]">#{carLastToken}</strong> · Bike Token{' '}
+                      <strong className="font-mono text-[#0B192C]">#{motoLastToken}</strong>
+                    </span>
+                  ) : (
+                    <span>
+                      Latest Token:{' '}
+                      <strong className="font-mono text-[#0B192C]">
+                        #{isCar ? carLastToken : motoLastToken}
+                      </strong>
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -561,7 +972,11 @@ export const StaffPanel: React.FC<StaffPanelProps> = ({
                   <div className="text-3xl font-extrabold text-[#B5892E] font-mono tabular-nums my-3">
                     {formatPkr(deptRevenue)}
                   </div>
-                  <div className="text-xs text-slate-500">Rate: {formatPkr(deptRate)} per entry</div>
+                  <div className="text-xs text-slate-500">
+                    {isBoth
+                      ? `Car ${formatPkr(settings.carRate)} · Bike ${formatPkr(settings.motorcycleRate)}`
+                      : `Rate: ${formatPkr(deptRate)} per entry`}
+                  </div>
                 </div>
               )}
             </div>
@@ -572,10 +987,12 @@ export const StaffPanel: React.FC<StaffPanelProps> = ({
             <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
               <h2 className="text-base font-bold text-[#0B192C]">Recent {deptLabel} Entries Today</h2>
               <span className="text-xs text-slate-500 font-mono tabular-nums">
-                Latest Token: #{lastAssignedToken}
+                {isBoth
+                  ? `Car #${carLastToken} · Bike #${motoLastToken}`
+                  : `Latest Token: #${isCar ? carLastToken : motoLastToken}`}
               </span>
             </div>
-            {recentEntries.length === 0 ? (
+            {displayRecentEntries.length === 0 ? (
               <div className="px-6 py-10 text-center text-sm text-slate-500">
                 No {deptLabel.toLowerCase()}s entered today yet.
               </div>
@@ -597,7 +1014,7 @@ export const StaffPanel: React.FC<StaffPanelProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {recentEntries.map((entry) => (
+                    {displayRecentEntries.map((entry) => (
                       <tr key={entry.clientEntryId} className="hover:bg-slate-50">
                         <td className="px-5 py-3 font-mono font-bold text-[#0B192C] tabular-nums">
                           #{entry.dailyTokenNumber}
@@ -662,18 +1079,28 @@ export const StaffPanel: React.FC<StaffPanelProps> = ({
           loadingHistory={loadingHistory}
           onClose={() => setActiveEntry(null)}
           onEdit={async (payload) => {
-            await editStaffEntry(activeEntry.id!, {
+            const res = await editStaffEntry(activeEntry.id!, {
               vehicleRegistration: payload.vehicleRegistration,
               reason: payload.reason,
             });
+            if (res.entry) {
+              void mirrorEntryUpdateToCloud(res.entry).catch(() => {});
+            }
             await refreshData();
           }}
           onUndo={async (reason) => {
-            await undoStaffEntryEdit(activeEntry.id!, reason);
+            const res = await undoStaffEntryEdit(activeEntry.id!, reason);
+            if (res.entry) {
+              void mirrorEntryUpdateToCloud(res.entry).catch(() => {});
+            }
             await refreshData();
           }}
           onDelete={async (reason) => {
-            await deleteStaffEntry(activeEntry.id!, reason);
+            const res = await deleteStaffEntry(activeEntry.id!, reason);
+            if (res.entry) {
+              deletedClientIdsRef.current.add(res.entry.clientEntryId);
+              void mirrorEntryUpdateToCloud(res.entry).catch(() => {});
+            }
             await refreshData();
           }}
         />

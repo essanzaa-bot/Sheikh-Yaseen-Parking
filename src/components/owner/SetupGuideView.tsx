@@ -62,8 +62,8 @@ npm start`}
           <h2 className="text-base font-bold text-[#0B192C]">03. Installing the Offline Staff PWA</h2>
           <ol className="list-decimal pl-5 space-y-1.5">
             <li>Open the site on the gate workstation while online and click <strong>Install Offline App</strong> in the top bar.</li>
-            <li>Sign in to the <strong>Staff Panel</strong> at least once while online so the workstation securely caches the staff passcode verifier and device sync token in IndexedDB.</li>
-            <li>If internet disconnects, staff can open the installed app, unlock with their passcode, enter cars and motorcycles, issue sequential midnight-resetting daily tokens, and print receipts normally.</li>
+            <li>Sign in to the <strong>Staff Panel</strong> at least once while online so the workstation securely caches the staff panel password verifier and device sync token in IndexedDB.</li>
+            <li>If internet disconnects, staff can open the installed app, sign in with their panel password, enter cars and motorcycles, issue sequential midnight-resetting daily tokens, and print receipts normally.</li>
             <li>When internet returns, all pending entries synchronize automatically to the server database with collision-safe token reconciliation.</li>
           </ol>
         </section>

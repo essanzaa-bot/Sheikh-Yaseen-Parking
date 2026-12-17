@@ -53,7 +53,12 @@ function rememberPrintedId(id) {
 function isOriginAllowed(origin) {
   if (!origin) return true;
   if (config.allowedOrigins.includes(origin)) return true;
-  return /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin);
+  if (/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin)) return true;
+  if (/^https:\/\/[a-z0-9.-]+\.run\.app$/i.test(origin)) return true;
+  if (/^http:\/\/(192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$/i.test(origin)) {
+    return true;
+  }
+  return false;
 }
 
 function setCorsHeaders(req, res) {
@@ -64,6 +69,7 @@ function setCorsHeaders(req, res) {
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Private-Network', 'true');
 }
 
 function sendJson(res, status, payload) {
@@ -175,6 +181,44 @@ function sendTcpRaw(host, port, buffer) {
   });
 }
 
+function listInstalledPrinters() {
+  return new Promise((resolve) => {
+    if (process.platform === 'win32') {
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', 'Get-Printer | Select-Object -ExpandProperty Name'],
+        { timeout: 2500 },
+        (err, stdout) => {
+          if (err) {
+            resolve([]);
+            return;
+          }
+          resolve(
+            String(stdout || '')
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+          );
+        }
+      );
+      return;
+    }
+
+    execFile('lpstat', ['-a'], { timeout: 2000 }, (err, stdout) => {
+      if (err) {
+        resolve([]);
+        return;
+      }
+      resolve(
+        String(stdout || '')
+          .split(/\r?\n/)
+          .map((line) => line.trim().split(/\s+/)[0])
+          .filter(Boolean)
+      );
+    });
+  });
+}
+
 function checkWindowsOrCupsPrinter(printerName) {
   return new Promise((resolve) => {
     if (process.platform === 'win32') {
@@ -184,9 +228,11 @@ function checkWindowsOrCupsPrinter(printerName) {
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-Command', psScript],
         { env: { ...process.env, SYT_PRINTER_NAME: printerName }, timeout: 2500 },
-        (err, stdout) => {
+        async (err, stdout) => {
           if (err) {
-            resolve({ ok: false, details: `Windows printer "${printerName}" not found` });
+            const available = await listInstalledPrinters();
+            const hint = available.length > 0 ? ` Installed: ${available.slice(0, 5).join(', ')}` : '';
+            resolve({ ok: false, details: `Windows printer "${printerName}" not found.${hint}` });
             return;
           }
           const status = String(stdout || '').trim();
@@ -200,9 +246,11 @@ function checkWindowsOrCupsPrinter(printerName) {
       return;
     }
 
-    execFile('lpstat', ['-p', printerName], { timeout: 2000 }, (err) => {
+    execFile('lpstat', ['-p', printerName], { timeout: 2000 }, async (err) => {
       if (err) {
-        resolve({ ok: false, details: `Printer "${printerName}" not registered in CUPS` });
+        const available = await listInstalledPrinters();
+        const hint = available.length > 0 ? ` Installed: ${available.slice(0, 5).join(', ')}` : '';
+        resolve({ ok: false, details: `Printer "${printerName}" not registered in CUPS.${hint}` });
         return;
       }
       resolve({ ok: true, details: `CUPS: ${printerName}` });
@@ -388,6 +436,17 @@ const server = http.createServer(async (req, res) => {
   }
 
   const reqPath = (req.url || '/').split('?')[0];
+
+  if (req.method === 'GET' && reqPath === '/printers') {
+    const printers = await listInstalledPrinters();
+    sendJson(res, 200, {
+      ok: true,
+      mode: config.mode,
+      configuredPrinter: config.printerName,
+      printers,
+    });
+    return;
+  }
 
   if (req.method === 'GET' && reqPath === '/health') {
     try {

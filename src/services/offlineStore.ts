@@ -114,25 +114,27 @@ export async function saveOfflineStaffProfile(params: {
 
 export async function verifyOfflineStaffSecret(
   secret: string,
-  username?: string,
-  requiredDepartment?: StaffDepartment
+  requiredDepartment: 'car' | 'motorcycle'
 ): Promise<{ profile: OfflineStaffProfile | null; departmentMismatch?: StaffDepartment }> {
   const db = await getDb();
   const profiles = (await db.getAll('offlineStaff')) as OfflineStaffProfile[];
-  const filtered = username
-    ? profiles.filter((p) => p.username.toLowerCase() === username.trim().toLowerCase())
-    : profiles;
+  const sameDeptProfiles = profiles.filter((p) => (p.department || 'car') === requiredDepartment || p.department === 'both');
+  const otherDeptProfiles = profiles.filter((p) => (p.department || 'car') !== requiredDepartment && p.department !== 'both');
 
-  for (const profile of filtered) {
-    const candidate = await derivePinVerifier(secret.trim(), profile.pinSalt);
+  for (const profile of sameDeptProfiles) {
+    const candidate = await derivePinVerifier(secret, profile.pinSalt);
     if (candidate === profile.pinVerifier) {
-      const profileDept: StaffDepartment = profile.department || 'car';
-      if (requiredDepartment && profileDept !== requiredDepartment) {
-        return { profile: null, departmentMismatch: profileDept };
-      }
-      return { profile: { ...profile, department: profileDept } };
+      return { profile: { ...profile, department: profile.department === 'both' ? 'both' : requiredDepartment } };
     }
   }
+
+  for (const profile of otherDeptProfiles) {
+    const candidate = await derivePinVerifier(secret, profile.pinSalt);
+    if (candidate === profile.pinVerifier) {
+      return { profile: null, departmentMismatch: profile.department || 'car' };
+    }
+  }
+
   return { profile: null };
 }
 
@@ -154,19 +156,36 @@ export async function getCachedSettingsOffline(): Promise<ParkingSettings | null
   return ((await db.get('settings', 'current')) as ParkingSettings | undefined) || null;
 }
 
-export async function syncTokenWatermarkOffline(tokenDate: string, serverMaxToken: number): Promise<void> {
+export async function syncTokenWatermarkOffline(
+  tokenDate: string,
+  serverMaxToken: number,
+  vehicleType?: VehicleType
+): Promise<void> {
   const db = await getDb();
   const tx = db.transaction('tokenCounters', 'readwrite');
-  const existing = (await tx.store.get(tokenDate)) as OfflineTokenCounter | undefined;
+  const key = vehicleType ? `${vehicleType}_${tokenDate}` : tokenDate;
+  const existing = (await tx.store.get(key)) as OfflineTokenCounter | undefined;
   const nextVal = Math.max(existing?.lastAssignedNumber || 0, serverMaxToken);
-  await tx.store.put({ tokenDate, lastAssignedNumber: nextVal });
+  await tx.store.put({ tokenDate: key, lastAssignedNumber: nextVal });
   await tx.done;
 }
 
-export async function resetTokenWatermarkIfServerEmpty(tokenDate: string): Promise<void> {
+export async function resetTokenWatermarkIfServerEmpty(
+  tokenDate: string,
+  vehicleType?: VehicleType
+): Promise<void> {
   const db = await getDb();
   const tx = db.transaction('tokenCounters', 'readwrite');
-  await tx.store.put({ tokenDate, lastAssignedNumber: 0 });
+  if (vehicleType) {
+    await tx.store.put({ tokenDate: `${vehicleType}_${tokenDate}`, lastAssignedNumber: 0 });
+    await tx.store.put({ tokenDate: `${vehicleType}_ALL`, lastAssignedNumber: 0 });
+  } else {
+    await tx.store.put({ tokenDate, lastAssignedNumber: 0 });
+    await tx.store.put({ tokenDate: `car_${tokenDate}`, lastAssignedNumber: 0 });
+    await tx.store.put({ tokenDate: `motorcycle_${tokenDate}`, lastAssignedNumber: 0 });
+    await tx.store.put({ tokenDate: 'car_ALL', lastAssignedNumber: 0 });
+    await tx.store.put({ tokenDate: 'motorcycle_ALL', lastAssignedNumber: 0 });
+  }
   await tx.done;
 }
 
@@ -180,6 +199,22 @@ export async function saveCachedEntriesFromServer(entries: ParkingEntry[]): Prom
     }
   }
   await tx.done;
+}
+
+export async function upsertCachedEntryOffline(entry: ParkingEntry): Promise<void> {
+  const db = await getDb();
+  const existing = (await db.get('entries', entry.clientEntryId)) as ParkingEntry | undefined;
+  if (!existing || existing.syncStatus !== 'pending_offline') {
+    await db.put('entries', entry);
+  }
+}
+
+export async function markCachedEntryDeletedOffline(clientEntryId: string): Promise<void> {
+  const db = await getDb();
+  const existing = (await db.get('entries', clientEntryId)) as ParkingEntry | undefined;
+  if (existing && existing.syncStatus !== 'pending_offline') {
+    await db.put('entries', { ...existing, isDeleted: true });
+  }
 }
 
 export async function createOfflineEntry(params: {
@@ -211,17 +246,35 @@ export async function createOfflineEntry(params: {
     return { entry: recentDup, duplicatePrevented: true };
   }
 
-  // Atomically increment local daily token counter for pktDate (auto-resets at midnight PKT)
+  // Atomically increment independent Car or Motorcycle offline token counter
   const tx = db.transaction(['tokenCounters', 'entries'], 'readwrite');
   const counterStore = tx.objectStore('tokenCounters');
   const entryStore = tx.objectStore('entries');
 
-  const counter = (await counterStore.get(pktDate)) as OfflineTokenCounter | undefined;
-  const nextToken = (counter?.lastAssignedNumber || 0) + 1;
-  await counterStore.put({ tokenDate: pktDate, lastAssignedNumber: nextToken });
+  const resetDaily = params.settings.tokenResetDaily !== false;
+  const counterScope = resetDaily ? pktDate : 'ALL';
+  const counterKey = `${params.vehicleType}_${counterScope}`;
+  const startNum = Math.max(
+    1,
+    Math.round(
+      params.vehicleType === 'car'
+        ? params.settings.carTokenStart || 1
+        : params.settings.motorcycleTokenStart || 1
+    )
+  );
+  const rawPrefix =
+    params.vehicleType === 'car'
+      ? params.settings.carTokenPrefix || 'C'
+      : params.settings.motorcycleTokenPrefix || 'M';
+  const prefix = rawPrefix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4) || (params.vehicleType === 'car' ? 'C' : 'M');
+
+  const counter = (await counterStore.get(counterKey)) as OfflineTokenCounter | undefined;
+  const currentLast = counter?.lastAssignedNumber || 0;
+  const nextToken = currentLast === 0 ? startNum : Math.max(currentLast + 1, startNum);
+  await counterStore.put({ tokenDate: counterKey, lastAssignedNumber: nextToken });
 
   const amount = params.vehicleType === 'car' ? params.settings.carRate : params.settings.motorcycleRate;
-  const ticketNumber = `OFF-${compactDate}-${String(nextToken).padStart(4, '0')}`;
+  const ticketNumber = `OFF-${prefix}-${compactDate}-${String(nextToken).padStart(4, '0')}`;
 
   const entry: ParkingEntry = {
     clientEntryId: crypto.randomUUID(),
@@ -263,11 +316,12 @@ export async function getOfflineTodaySummary(department?: StaffDepartment | null
   const db = await getDb();
   const pktDate = getPktDateStr();
   const rawEntries = (await db.getAllFromIndex('entries', 'entryPktDate', pktDate)) as ParkingEntry[];
+  const deptScoped = department && department !== 'both';
   const entries = rawEntries.filter(
-    (e) => !e.isDeleted && (!department || e.vehicleType === department)
+    (e) => !e.isDeleted && (!deptScoped || e.vehicleType === department)
   );
   const pendingAll = (await db.getAllFromIndex('entries', 'syncStatus', 'pending_offline')) as ParkingEntry[];
-  const pending = department ? pendingAll.filter((p) => p.vehicleType === department) : pendingAll;
+  const pending = deptScoped ? pendingAll.filter((p) => p.vehicleType === department) : pendingAll;
 
   let carCount = 0;
   let motorcycleCount = 0;
@@ -298,14 +352,47 @@ export async function getOfflineTodaySummary(department?: StaffDepartment | null
 }
 
 export async function markEntriesSynced(
-  results: Array<{ clientEntryId: string; status: 'synced' | 'reconciled' | 'already_synced'; entry: ParkingEntry }>
+  results: Array<{
+    clientEntryId: string;
+    status: 'synced' | 'reconciled' | 'already_synced' | 'discarded_pre_reset';
+    entry: ParkingEntry;
+  }>
 ): Promise<void> {
   const db = await getDb();
   const tx = db.transaction('entries', 'readwrite');
   for (const item of results) {
-    await tx.store.put(item.entry);
+    if (item.status === 'discarded_pre_reset') {
+      await tx.store.delete(item.clientEntryId);
+    } else {
+      await tx.store.put(item.entry);
+    }
   }
   await tx.done;
+}
+
+export async function purgeEntriesBeforeReset(resetAtIso: string): Promise<boolean> {
+  if (!resetAtIso) return false;
+  const db = await getDb();
+  const handled = (await db.get('meta', 'lastDataResetAt')) as string | undefined;
+  if (handled === resetAtIso) return false;
+
+  const tx = db.transaction(['entries', 'tokenCounters', 'meta'], 'readwrite');
+  const entryStore = tx.objectStore('entries');
+  const allEntries = (await entryStore.getAll()) as ParkingEntry[];
+  let keptCount = 0;
+  for (const item of allEntries) {
+    if (!item.entryDatetime || item.entryDatetime < resetAtIso) {
+      await entryStore.delete(item.clientEntryId);
+    } else {
+      keptCount++;
+    }
+  }
+  if (keptCount === 0) {
+    await tx.objectStore('tokenCounters').clear();
+  }
+  await tx.objectStore('meta').put(resetAtIso, 'lastDataResetAt');
+  await tx.done;
+  return true;
 }
 
 export async function clearOfflineEntriesAndCounters(): Promise<void> {

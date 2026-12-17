@@ -3,7 +3,8 @@ import { createPortal } from 'react-dom';
 import type { ParkingEntry, ParkingSettings } from '../types/parking';
 import {
   formatPkr,
-  formatPktReceiptDateTime,
+  formatPktDate,
+  formatPktShortTime,
   formatReceiptTimings,
 } from '../utils/pktTime';
 
@@ -32,10 +33,28 @@ const ReceiptBody: React.FC<{
   entryIdAttr?: string;
 }> = ({ entry, settings, id, entryIdAttr }) => {
   const is58mm = settings.printerPaperWidth === '58mm';
-  const heading = entry.vehicleType === 'car' ? 'CAR PARKING' : 'MOTORCYCLE PARKING';
+  const businessName = (settings.businessName || 'SHEIKH YASEEN TOWER').trim().toUpperCase();
+  const receiptHeader = (settings.receiptHeader || 'PARKING RECEIPT').trim().toUpperCase();
+  const receiptFooter = (settings.receiptFooter || 'Thankyou For parking').trim() || 'Thankyou For parking';
+  const showCharges = settings.receiptShowCharges !== false;
   const timings = formatReceiptTimings(settings.serviceStartTime, settings.serviceEndTime, settings.is24_7);
-  const formattedDateTime = formatPktReceiptDateTime(entry.entryDatetime);
+  const formattedDate = formatPktDate(entry.entryDatetime);
+  const formattedTime = formatPktShortTime(entry.entryDatetime);
   const formattedAmount = formatPkr(entry.parkingAmount);
+  const vehicleTypeLabel = entry.vehicleType === 'car' ? 'Car' : 'Motorcycle';
+  const plateLen = entry.vehicleRegistration.length;
+
+  const vehSizeClass = is58mm
+    ? plateLen >= 11
+      ? 'text-[16px]'
+      : plateLen >= 8
+      ? 'text-[20px]'
+      : 'text-[24px]'
+    : plateLen >= 11
+    ? 'text-[20px]'
+    : plateLen >= 8
+    ? 'text-[25px]'
+    : 'text-[30px]';
 
   return (
     <div
@@ -43,88 +62,118 @@ const ReceiptBody: React.FC<{
       data-entry-id={entryIdAttr}
       style={{ fontFamily: 'Arial, Helvetica, sans-serif' }}
       className={`bg-white text-black select-text mx-auto border border-neutral-300 print:border-0 ${
-        is58mm ? 'paper-58mm w-[220px] px-2.5 py-2.5 text-[11px]' : 'paper-80mm w-[300px] px-3.5 py-3 text-[13px]'
+        is58mm
+          ? 'paper-58mm w-[220px] px-3 py-3.5 text-[11px]'
+          : 'paper-80mm w-[300px] px-4 py-4 text-[12.5px]'
       }`}
     >
-      {/* Title */}
-      <div className="text-center pb-1.5">
+      {/* Header matching printed receipt: SHEIKH YASEEN TOWER / PARKING RECEIPT / 24/7 Service */}
+      <div className={`text-center ${is58mm ? 'pb-2' : 'pb-2.5'}`}>
         <div
-          style={{ fontFamily: "Georgia, 'Times New Roman', Times, serif" }}
-          className={`font-bold tracking-tight text-black ${is58mm ? 'text-[17px]' : 'text-[23px]'} leading-tight`}
+          style={{ fontFamily: "Georgia, 'Times New Roman', serif" }}
+          className={`font-bold uppercase tracking-wide text-black ${
+            is58mm ? 'text-[15px]' : 'text-[19px]'
+          } leading-tight`}
         >
-          Sheikh Yaseen Tower
+          {businessName}
         </div>
-      </div>
-
-      <div className="border-t-[1.5px] border-black" />
-
-      {/* Receipt Category Heading */}
-      <div className="text-center py-1">
-        <div className={`font-semibold tracking-[0.08em] uppercase text-black ${is58mm ? 'text-[12px]' : 'text-[15px]'} leading-tight`}>
-          {heading}
+        <div
+          className={`font-semibold tracking-[0.05em] uppercase text-black mt-1 ${
+            is58mm ? 'text-[11px]' : 'text-[13px]'
+          } leading-tight`}
+        >
+          {receiptHeader}
         </div>
-      </div>
-
-      <div className="border-t-[1.5px] border-black" />
-
-      {/* Service Hours / 24/7 Service */}
-      <div className="text-center pt-1.5 pb-1">
-        <div className={`font-semibold text-black ${is58mm ? 'text-[12px]' : 'text-[14.5px]'} leading-tight`}>
+        <div
+          className={`font-semibold text-black mt-0.5 ${
+            is58mm ? 'text-[10.5px]' : 'text-[12px]'
+          } leading-tight`}
+        >
           {timings}
         </div>
       </div>
 
-      {/* DATE, VEH NO, AMOUNT */}
-      <div className={`mt-1 mb-2 space-y-1.5 leading-tight ${is58mm ? 'text-[11px]' : 'text-[13.5px]'}`}>
-        <div className="flex items-baseline gap-2">
-          <div className={`font-medium shrink-0 flex items-baseline justify-between ${is58mm ? 'w-[64px]' : 'w-[84px]'}`}>
-            <span>DATE</span>
-            <span>:</span>
-          </div>
-          <div className={`flex-1 font-semibold tabular-nums text-center whitespace-nowrap ${is58mm ? 'text-[10.5px]' : 'text-[13px]'}`}>
-            {formattedDateTime}
-          </div>
-        </div>
+      <div className="border-t border-black" />
 
-        <div className="flex items-baseline gap-2">
-          <div className={`font-medium shrink-0 ${is58mm ? 'w-[64px]' : 'w-[84px]'}`}>VEH NO:</div>
-          <div className={`flex-1 font-bold tracking-wide text-center ${is58mm ? 'text-[15px]' : 'text-[18px]'}`}>
-            {entry.vehicleRegistration}
-          </div>
-        </div>
-
-        <div className="flex items-baseline gap-2">
-          <div className={`font-medium shrink-0 ${is58mm ? 'w-[64px]' : 'w-[84px]'}`}>AMOUNT :</div>
-          <div className={`flex-1 font-bold tabular-nums text-center ${is58mm ? 'text-[14px]' : 'text-[17px]'}`}>
-            {formattedAmount}
-          </div>
-        </div>
-      </div>
-
-      <div className="border-t-[1.5px] border-black" />
-
-      {/* Daily Token Number */}
-      <div className="py-1.5 flex items-center justify-between gap-2">
-        <span className={`font-semibold uppercase tracking-wide shrink-0 ${is58mm ? 'text-[13px]' : 'text-[17px]'}`}>
-          TOKEN NO:
-        </span>
-        <span className={`font-bold leading-none tabular-nums pr-2 ${is58mm ? 'text-[30px]' : 'text-[38px]'}`}>
-          {entry.dailyTokenNumber}
-        </span>
-      </div>
-
-      <div className="border-t-[1.5px] border-black" />
-
-      {/* Footer with flanking horizontal lines */}
-      <div className="pt-2 pb-0.5 flex items-center gap-2">
-        <span className="flex-1 border-t-[1.5px] border-black" />
-        <span
-          style={{ fontFamily: "Georgia, 'Times New Roman', Times, serif" }}
-          className={`font-medium text-black whitespace-nowrap ${is58mm ? 'text-[11px]' : 'text-[13.5px]'}`}
+      {/* Centered Token Number Block */}
+      <div className={`text-center ${is58mm ? 'py-2' : 'py-2.5'}`}>
+        <div
+          className={`font-semibold uppercase tracking-[0.06em] text-black leading-tight ${
+            is58mm ? 'text-[11px]' : 'text-[12.5px]'
+          }`}
         >
-          Thankyou For parking
+          TOKEN NO
+        </div>
+        <div
+          className={`font-extrabold leading-none tabular-nums text-black mt-1.5 ${
+            is58mm ? 'text-[28px]' : 'text-[36px]'
+          }`}
+        >
+          {entry.dailyTokenNumber}
+        </div>
+      </div>
+
+      <div className="border-t border-black" />
+
+      {/* Two-Column Vehicle & Billing Details */}
+      <div className={is58mm ? 'py-2.5 space-y-2 leading-snug' : 'py-3 space-y-2.5 leading-snug'}>
+        <div className="flex items-center justify-between gap-2">
+          <span className={`font-semibold uppercase shrink-0 ${is58mm ? 'text-[10px]' : 'text-[11.5px]'}`}>
+            VEH NO
+          </span>
+          <span
+            className={`flex-1 font-extrabold tracking-wide text-right leading-none text-black break-words ${vehSizeClass}`}
+          >
+            {entry.vehicleRegistration}
+          </span>
+        </div>
+
+        <div className="flex items-baseline justify-between gap-2">
+          <span className={`font-semibold uppercase shrink-0 ${is58mm ? 'text-[10px]' : 'text-[11.5px]'}`}>
+            VEHICLE TYPE
+          </span>
+          <span className={`font-semibold text-right text-black ${is58mm ? 'text-[11px]' : 'text-[13px]'}`}>
+            {vehicleTypeLabel}
+          </span>
+        </div>
+
+        <div className="flex items-baseline justify-between gap-2">
+          <span className={`font-semibold uppercase shrink-0 ${is58mm ? 'text-[10px]' : 'text-[11.5px]'}`}>
+            DATE
+          </span>
+          <span className={`font-semibold tabular-nums text-right text-black ${is58mm ? 'text-[11px]' : 'text-[13px]'}`}>
+            {formattedDate}
+          </span>
+        </div>
+
+        <div className="flex items-baseline justify-between gap-2">
+          <span className={`font-semibold uppercase shrink-0 ${is58mm ? 'text-[10px]' : 'text-[11.5px]'}`}>
+            TIME
+          </span>
+          <span className={`font-semibold tabular-nums text-right text-black ${is58mm ? 'text-[11px]' : 'text-[13px]'}`}>
+            {formattedTime}
+          </span>
+        </div>
+
+        {showCharges && (
+          <div className="flex items-baseline justify-between gap-2">
+            <span className={`font-semibold uppercase shrink-0 ${is58mm ? 'text-[10px]' : 'text-[11.5px]'}`}>
+              PARKING CHARGES
+            </span>
+            <span className={`font-extrabold tabular-nums text-right text-black ${is58mm ? 'text-[13px]' : 'text-[15.5px]'}`}>
+              {formattedAmount}
+            </span>
+          </div>
+        )}
+      </div>
+
+      <div className="border-t border-black" />
+
+      {/* Footer */}
+      <div className={`text-center ${is58mm ? 'pt-2.5 pb-0.5' : 'pt-3 pb-0.5'}`}>
+        <span className={`font-semibold text-black ${is58mm ? 'text-[11.5px]' : 'text-[13.5px]'}`}>
+          {receiptFooter}
         </span>
-        <span className="flex-1 border-t-[1.5px] border-black" />
       </div>
     </div>
   );

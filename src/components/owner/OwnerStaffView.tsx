@@ -5,9 +5,13 @@ import {
   Bike,
   Car,
   Edit3,
+  Eye,
+  EyeOff,
   History,
   KeyRound,
   Plus,
+  Power,
+  RotateCcw,
   Search,
   Shield,
   Sliders,
@@ -16,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  DepartmentPanelStatus,
   EntryModificationRecord,
   LoginHistoryRecord,
   ParkingEntry,
@@ -28,12 +33,15 @@ import { EMPTY_STAFF_PERMISSIONS, STAFF_PERMISSION_DEFINITIONS } from '../../typ
 import {
   createStaffAccount,
   fetchOwnerControlCenter,
+  fetchOwnerDepartmentPanels,
   fetchStaffAccounts,
   fetchStaffMemberActivity,
   revokeStaffAccess,
+  updateOwnerDepartmentPanel,
   updateStaffAccount,
   updateStaffPermissions,
 } from '../../services/api';
+import { useFirebaseSync } from '../../services/firebaseSync';
 import { subscribeRealtimeEvents } from '../../services/realtime';
 import { formatPkr, formatPktDate, formatPktShortTime } from '../../utils/pktTime';
 
@@ -50,18 +58,36 @@ function countEnabledPermissions(perms?: StaffPermissions): number {
 }
 
 export const OwnerStaffView: React.FC = () => {
+  const { cloudRole, cloudOperators, authorizeOperator, toggleOperatorActive } = useFirebaseSync();
   const [staff, setStaff] = useState<StaffAccount[]>([]);
-  const [summary, setSummary] = useState({
+  const [summary, setSummary] = useState<{
+    total: number;
+    active: number;
+    inactive: number;
+    revoked: number;
+    carCount: number;
+    motorcycleCount: number;
+    bothCount?: number;
+  }>({
     total: 0,
     active: 0,
     inactive: 0,
     revoked: 0,
     carCount: 0,
     motorcycleCount: 0,
+    bothCount: 0,
   });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+
+  // Cloud Operators State
+  const [opUid, setOpUid] = useState('');
+  const [opEmail, setOpEmail] = useState('');
+  const [opName, setOpName] = useState('');
+  const [opDept, setOpDept] = useState<StaffDepartment>('car');
+  const [opStaffId, setOpStaffId] = useState('0');
+  const [opSaving, setOpSaving] = useState(false);
 
   // Control Center Tabs & Global Logs
   const [centerTab, setCenterTab] = useState<'directory' | 'logins' | 'modifications' | 'permission_audits'>(
@@ -76,13 +102,23 @@ export const OwnerStaffView: React.FC = () => {
   const [deptFilter, setDeptFilter] = useState<'all' | StaffDepartment>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive' | 'revoked'>('all');
 
+  // Independent Car & Motorcycle Panel Passwords & Access State
+  const [panels, setPanels] = useState<{
+    car: DepartmentPanelStatus | null;
+    motorcycle: DepartmentPanelStatus | null;
+  }>({ car: null, motorcycle: null });
+  const [carPanelPassInput, setCarPanelPassInput] = useState('');
+  const [showCarPanelPass, setShowCarPanelPass] = useState(false);
+  const [motoPanelPassInput, setMotoPanelPassInput] = useState('');
+  const [showMotoPanelPass, setShowMotoPanelPass] = useState(false);
+  const [panelSavingDept, setPanelSavingDept] = useState<StaffDepartment | null>(null);
+
   // Create Staff Form (all 15 permissions strictly default OFF)
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [fullName, setFullName] = useState('');
   const [username, setUsername] = useState('');
   const [department, setDepartment] = useState<StaffDepartment>('car');
   const [password, setPassword] = useState('');
-  const [pin, setPin] = useState('');
   const [createPerms, setCreatePerms] = useState<StaffPermissions>(() => ({ ...EMPTY_STAFF_PERMISSIONS }));
   const [creating, setCreating] = useState(false);
 
@@ -90,9 +126,7 @@ export const OwnerStaffView: React.FC = () => {
   const [editing, setEditing] = useState<StaffAccount | null>(null);
   const [editName, setEditName] = useState('');
   const [editDepartment, setEditDepartment] = useState<StaffDepartment>('car');
-  const [editPin, setEditPin] = useState('');
   const [editPassword, setEditPassword] = useState('');
-  const [clearPin, setClearPin] = useState(false);
   const [editSaving, setEditSaving] = useState(false);
 
   // Staff Profile & 15-Permission Matrix Modal
@@ -117,12 +151,17 @@ export const OwnerStaffView: React.FC = () => {
   const loadAll = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const [staffRes, ccRes] = await Promise.all([fetchStaffAccounts(), fetchOwnerControlCenter()]);
+      const [staffRes, ccRes, panelsRes] = await Promise.all([
+        fetchStaffAccounts(),
+        fetchOwnerControlCenter(),
+        fetchOwnerDepartmentPanels(),
+      ]);
       setStaff(staffRes.staff);
       setSummary(staffRes.summary);
       setGlobalMods(ccRes.modifications);
       setGlobalLogins(ccRes.loginHistory);
       setGlobalPermAudits(ccRes.permissionAudits);
+      setPanels(panelsRes.panels);
     } catch (err) {
       if (!silent) {
         setError(err instanceof Error ? err.message : 'Failed to load staff control center.');
@@ -166,6 +205,73 @@ export const OwnerStaffView: React.FC = () => {
     });
   }, [staff, searchQuery, deptFilter, statusFilter]);
 
+  const handleSavePanelPassword = async (e: React.FormEvent, dept: StaffDepartment) => {
+    e.preventDefault();
+    const rawPass = dept === 'car' ? carPanelPassInput : motoPanelPassInput;
+    const deptLabel = dept === 'car' ? 'Car Parking Panel' : 'Motorcycle Parking Panel';
+    setError('');
+    setNotice('');
+    if (rawPass.length < 4) {
+      setError(`${deptLabel} password must be at least 4 characters.`);
+      return;
+    }
+    setPanelSavingDept(dept);
+    try {
+      const res = await updateOwnerDepartmentPanel(dept, { password: rawPass });
+      setPanels(res.panels);
+      if (dept === 'car') {
+        setCarPanelPassInput('');
+      } else {
+        setMotoPanelPassInput('');
+      }
+      setNotice(`${deptLabel} password updated successfully.`);
+      await loadAll(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to update ${deptLabel} password.`);
+    } finally {
+      setPanelSavingDept(null);
+    }
+  };
+
+  const handleResetPanelPassword = async (dept: StaffDepartment) => {
+    const deptLabel = dept === 'car' ? 'Car Parking Panel' : 'Motorcycle Parking Panel';
+    setError('');
+    setNotice('');
+    setPanelSavingDept(dept);
+    try {
+      const res = await updateOwnerDepartmentPanel(dept, { resetPassword: true });
+      setPanels(res.panels);
+      if (dept === 'car') {
+        setCarPanelPassInput('');
+      } else {
+        setMotoPanelPassInput('');
+      }
+      setNotice(`${deptLabel} password reset. Set a new password before staff can sign in.`);
+      await loadAll(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to reset ${deptLabel} password.`);
+    } finally {
+      setPanelSavingDept(null);
+    }
+  };
+
+  const handleTogglePanelEnabled = async (dept: StaffDepartment, nextEnabled: boolean) => {
+    const deptLabel = dept === 'car' ? 'Car Parking Panel' : 'Motorcycle Parking Panel';
+    setError('');
+    setNotice('');
+    setPanelSavingDept(dept);
+    try {
+      const res = await updateOwnerDepartmentPanel(dept, { isEnabled: nextEnabled });
+      setPanels(res.panels);
+      setNotice(`${deptLabel} ${nextEnabled ? 'enabled' : 'disabled'}.`);
+      await loadAll(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to update ${deptLabel} status.`);
+    } finally {
+      setPanelSavingDept(null);
+    }
+  };
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
@@ -176,14 +282,12 @@ export const OwnerStaffView: React.FC = () => {
         username,
         fullName,
         password,
-        pin: pin || undefined,
         department,
         permissions: createPerms,
       });
       setFullName('');
       setUsername('');
       setPassword('');
-      setPin('');
       setCreatePerms({ ...EMPTY_STAFF_PERMISSIONS });
       setShowCreateForm(false);
       setNotice('Staff account created successfully.');
@@ -212,9 +316,7 @@ export const OwnerStaffView: React.FC = () => {
     setEditing(member);
     setEditName(member.fullName);
     setEditDepartment(member.department);
-    setEditPin('');
     setEditPassword('');
-    setClearPin(false);
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
@@ -227,8 +329,6 @@ export const OwnerStaffView: React.FC = () => {
       await updateStaffAccount(editing.id, {
         fullName: editName,
         department: editDepartment,
-        pin: !clearPin && editPin ? editPin : undefined,
-        clearPin,
         password: editPassword || undefined,
       });
       setEditing(null);
@@ -296,6 +396,31 @@ export const OwnerStaffView: React.FC = () => {
     }
   };
 
+  const handleAuthorizeOperator = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    setOpSaving(true);
+    try {
+      await authorizeOperator({
+        uid: opUid,
+        email: opEmail,
+        displayName: opName,
+        department: opDept,
+        staffId: Number(opStaffId) || 0,
+      });
+      setOpUid('');
+      setOpEmail('');
+      setOpName('');
+      setOpStaffId('0');
+      setNotice('Cloud Operator authorized for Firebase multi-device access.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to authorize Cloud Operator.');
+    } finally {
+      setOpSaving(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -325,8 +450,139 @@ export const OwnerStaffView: React.FC = () => {
         </div>
       )}
 
+      {/* Independent Car & Motorcycle Panel Passwords & Access Control */}
+      <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-3">
+          <div className="flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-[#B5892E]" />
+            <h2 className="text-base font-bold text-[#0B192C]">
+              Staff Panel Passwords &amp; Access Control (Password-Only Login)
+            </h2>
+          </div>
+          <span className="text-xs text-slate-500">
+            Staff sign into Car or Motorcycle panels with their panel password only
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          {(['car', 'motorcycle'] as const).map((dept) => {
+            const isCar = dept === 'car';
+            const status = isCar ? panels.car : panels.motorcycle;
+            const passValue = isCar ? carPanelPassInput : motoPanelPassInput;
+            const setPassValue = isCar ? setCarPanelPassInput : setMotoPanelPassInput;
+            const showPass = isCar ? showCarPanelPass : showMotoPanelPass;
+            const setShowPass = isCar ? setShowCarPanelPass : setShowMotoPanelPass;
+            const busy = panelSavingDept === dept;
+            const isEnabled = status ? status.isEnabled : true;
+            const hasPassword = status ? status.hasPassword : false;
+
+            return (
+              <div
+                key={dept}
+                className={`rounded-xl border p-5 space-y-4 ${
+                  isCar ? 'border-slate-200 bg-slate-50/50' : 'border-[#C89B3C]/35 bg-[#C89B3C]/[0.03]'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <div
+                      className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 ${
+                        isCar
+                          ? 'bg-[#0B192C] text-[#E8C56E]'
+                          : 'bg-[#C89B3C]/15 text-[#9A6F18] border border-[#C89B3C]/40'
+                      }`}
+                    >
+                      {isCar ? <Car className="w-5 h-5" /> : <Bike className="w-5 h-5" />}
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-bold text-[#0B192C]">
+                        {isCar ? 'Car Parking Staff Panel' : 'Motorcycle Parking Staff Panel'}
+                      </h3>
+                      <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-2">
+                        <span className={`font-semibold ${isEnabled ? 'text-emerald-700' : 'text-red-700'}`}>
+                          {isEnabled ? 'Access Enabled' : 'Access Disabled'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className={`font-semibold ${hasPassword ? 'text-[#0B192C]' : 'text-amber-700'}`}>
+                          {hasPassword ? 'Password Active' : 'No Password Set'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleTogglePanelEnabled(dept, !isEnabled)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50 shrink-0 ${
+                      isEnabled
+                        ? 'border-red-200 bg-white text-red-700 hover:bg-red-50'
+                        : 'border-emerald-200 bg-white text-emerald-700 hover:bg-emerald-50'
+                    }`}
+                  >
+                    <Power className="w-3.5 h-3.5" />
+                    {isEnabled ? 'Disable Panel' : 'Enable Panel'}
+                  </button>
+                </div>
+
+                <form onSubmit={(e) => void handleSavePanelPassword(e, dept)} className="space-y-2.5">
+                  <label className="block text-xs font-medium text-slate-600">
+                    {hasPassword ? 'Change / Set New Password' : 'Set Initial Panel Password'} (min 4 characters)
+                  </label>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <div className="relative flex-1">
+                      <input
+                        type={showPass ? 'text' : 'password'}
+                        minLength={4}
+                        value={passValue}
+                        onChange={(e) => setPassValue(e.target.value)}
+                        placeholder={
+                          isCar ? 'Enter new Car panel password' : 'Enter new Motorcycle panel password'
+                        }
+                        className="w-full rounded-lg border border-slate-300 bg-white pl-3 pr-9 py-2 text-sm focus:outline-none focus:border-[#0B192C]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPass((v) => !v)}
+                        aria-label={showPass ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-[#0B192C] cursor-pointer"
+                      >
+                        {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={busy || passValue.length < 4}
+                      className="rounded-lg bg-[#0B192C] text-white px-4 py-2 text-xs font-semibold hover:bg-[#132948] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      {busy ? 'Saving...' : hasPassword ? 'Update Password' : 'Set Password'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || !hasPassword}
+                      onClick={() => void handleResetPanelPassword(dept)}
+                      className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Reset
+                    </button>
+                  </div>
+                </form>
+
+                {status?.updatedAt && (
+                  <div className="text-[11px] text-slate-500">
+                    Last updated: {formatPktDate(status.updatedAt)} {formatPktShortTime(status.updatedAt)}
+                    {status.linkedStaffName ? ` · Operator profile: ${status.linkedStaffName}` : ''}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
       {/* Control Center KPI Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
         {[
           { label: 'Total Staff', val: summary.total, tone: 'text-[#0B192C]' },
           { label: 'Active', val: summary.active, tone: 'text-emerald-700' },
@@ -334,6 +590,7 @@ export const OwnerStaffView: React.FC = () => {
           { label: 'Revoked', val: summary.revoked, tone: 'text-red-700' },
           { label: 'Car Dept', val: summary.carCount, tone: 'text-[#0B192C]' },
           { label: 'Motorcycle Dept', val: summary.motorcycleCount, tone: 'text-[#B5892E]' },
+          { label: 'Both Depts', val: summary.bothCount || 0, tone: 'text-[#0B192C]' },
         ].map((kpi) => (
           <div key={kpi.label} className="bg-white border border-slate-200 rounded-xl p-4">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">{kpi.label}</div>
@@ -353,7 +610,7 @@ export const OwnerStaffView: React.FC = () => {
             <span className="text-xs text-slate-500">All 15 permissions start OFF unless enabled below</span>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">Department Panel</label>
               <select
@@ -363,6 +620,7 @@ export const OwnerStaffView: React.FC = () => {
               >
                 <option value="car">Car Management</option>
                 <option value="motorcycle">Motorcycle Management</option>
+                <option value="both">Both (Car &amp; Motorcycle)</option>
               </select>
             </div>
             <div>
@@ -377,7 +635,7 @@ export const OwnerStaffView: React.FC = () => {
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Username</label>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Internal Account ID</label>
               <input
                 type="text"
                 required
@@ -397,17 +655,6 @@ export const OwnerStaffView: React.FC = () => {
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="Min 4 chars"
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:border-[#0B192C]"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Gate Passcode (optional)</label>
-              <input
-                type="password"
-                inputMode="numeric"
-                value={pin}
-                onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 8))}
-                placeholder="4–8 digits (optional)"
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:border-[#0B192C]"
               />
             </div>
           </div>
@@ -528,6 +775,7 @@ export const OwnerStaffView: React.FC = () => {
               <option value="all">All Departments</option>
               <option value="car">Car Management</option>
               <option value="motorcycle">Motorcycle Management</option>
+              <option value="both">Both (Car &amp; Motorcycle)</option>
             </select>
             <select
               value={statusFilter}
@@ -586,10 +834,16 @@ export const OwnerStaffView: React.FC = () => {
                             <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0B192C]">
                               {m.department === 'car' ? (
                                 <Car className="w-3.5 h-3.5 text-[#B5892E]" />
-                              ) : (
+                              ) : m.department === 'motorcycle' ? (
                                 <Bike className="w-3.5 h-3.5 text-[#B5892E]" />
+                              ) : (
+                                <Shield className="w-3.5 h-3.5 text-[#B5892E]" />
                               )}
-                              {m.department === 'car' ? 'Car Dept' : 'Motorcycle Dept'}
+                              {m.department === 'car'
+                                ? 'Car Dept'
+                                : m.department === 'motorcycle'
+                                ? 'Motorcycle Dept'
+                                : 'Car & Motorcycle'}
                             </span>
                           </td>
                           <td className="px-4 py-3 text-xs font-semibold">
@@ -864,6 +1118,7 @@ export const OwnerStaffView: React.FC = () => {
                 >
                   <option value="car">Car Management</option>
                   <option value="motorcycle">Motorcycle Management</option>
+                  <option value="both">Both (Car &amp; Motorcycle)</option>
                 </select>
               </div>
               <div>
@@ -877,29 +1132,6 @@ export const OwnerStaffView: React.FC = () => {
                   placeholder="Min 4 chars"
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:border-[#0B192C]"
                 />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">
-                  New Gate Passcode (leave blank to keep current)
-                </label>
-                <input
-                  type="password"
-                  inputMode="numeric"
-                  disabled={clearPin}
-                  value={editPin}
-                  onChange={(e) => setEditPin(e.target.value.replace(/\D/g, '').slice(0, 8))}
-                  placeholder="4–8 digits"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:border-[#0B192C] disabled:bg-slate-100"
-                />
-                <label className="mt-2 flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={clearPin}
-                    onChange={(e) => setClearPin(e.target.checked)}
-                    className="rounded border-slate-300"
-                  />
-                  <span>Clear existing Gate Passcode (require Password only)</span>
-                </label>
               </div>
 
               <div className="flex justify-end gap-2 pt-2">
@@ -930,8 +1162,12 @@ export const OwnerStaffView: React.FC = () => {
             <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
               <div>
                 <div className="text-xs font-mono uppercase tracking-wider text-[#B5892E]">
-                  {inspecting.department === 'car' ? 'Car Management Staff' : 'Motorcycle Management Staff'} · @
-                  {inspecting.username}
+                  {inspecting.department === 'car'
+                    ? 'Car Management Staff'
+                    : inspecting.department === 'motorcycle'
+                    ? 'Motorcycle Management Staff'
+                    : 'Car & Motorcycle Management Staff'}{' '}
+                  · @{inspecting.username}
                 </div>
                 <h3 className="text-xl font-bold text-[#0B192C] mt-0.5">{inspecting.fullName}</h3>
                 <div className="text-xs text-slate-500 mt-1 flex flex-wrap gap-3">
@@ -1205,6 +1441,114 @@ export const OwnerStaffView: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Firebase Cloud Operators (Multi-Device Google Auth) */}
+      <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-3">
+          <div className="flex items-center gap-2">
+            <Shield className="w-4 h-4 text-[#B5892E]" />
+            <h2 className="text-base font-bold text-[#0B192C]">Cloud Operators (Multi-Device Firebase Sync)</h2>
+          </div>
+          <span className="text-xs text-slate-500">
+            {cloudRole === 'admin'
+              ? `${cloudOperators.length} authorized cloud operator(s)`
+              : 'Connect Google Cloud in Security & Backups to authorize multi-device cloud operators'}
+          </span>
+        </div>
+
+        {cloudRole === 'admin' ? (
+          <>
+            <form onSubmit={handleAuthorizeOperator} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+              <input
+                type="text"
+                required
+                value={opUid}
+                onChange={(e) => setOpUid(e.target.value)}
+                placeholder="Firebase Auth UID"
+                className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono focus:outline-none focus:border-[#0B192C]"
+              />
+              <input
+                type="email"
+                required
+                value={opEmail}
+                onChange={(e) => setOpEmail(e.target.value)}
+                placeholder="operator@gmail.com"
+                className="rounded-lg border border-slate-300 px-3 py-2 text-xs focus:outline-none focus:border-[#0B192C]"
+              />
+              <input
+                type="text"
+                required
+                value={opName}
+                onChange={(e) => setOpName(e.target.value)}
+                placeholder="Operator Name"
+                className="rounded-lg border border-slate-300 px-3 py-2 text-xs focus:outline-none focus:border-[#0B192C]"
+              />
+              <select
+                value={opDept}
+                onChange={(e) => setOpDept(e.target.value as StaffDepartment)}
+                className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white focus:outline-none focus:border-[#0B192C]"
+              >
+                <option value="car">Car Dept</option>
+                <option value="motorcycle">Motorcycle Dept</option>
+                <option value="both">Both Depts</option>
+              </select>
+              <button
+                type="submit"
+                disabled={opSaving}
+                className="rounded-lg bg-[#0B192C] text-white px-4 py-2 text-xs font-semibold hover:bg-[#132948] disabled:opacity-50 cursor-pointer"
+              >
+                {opSaving ? 'Authorizing...' : 'Authorize Operator'}
+              </button>
+            </form>
+
+            {cloudOperators.length > 0 && (
+              <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                <table className="w-full text-xs">
+                  <thead className="bg-slate-50 text-slate-500 border-b border-slate-100">
+                    <tr>
+                      <th className="text-left font-semibold px-4 py-2.5">Name</th>
+                      <th className="text-left font-semibold px-4 py-2.5">Email</th>
+                      <th className="text-left font-semibold px-4 py-2.5">UID</th>
+                      <th className="text-left font-semibold px-4 py-2.5">Department</th>
+                      <th className="text-left font-semibold px-4 py-2.5">Status</th>
+                      <th className="text-right font-semibold px-4 py-2.5">Toggle</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {cloudOperators.map((op) => (
+                      <tr key={op.uid}>
+                        <td className="px-4 py-2.5 font-semibold text-[#0B192C]">{op.displayName}</td>
+                        <td className="px-4 py-2.5 text-slate-600">{op.email}</td>
+                        <td className="px-4 py-2.5 font-mono text-slate-500">{op.uid}</td>
+                        <td className="px-4 py-2.5 capitalize">{op.department}</td>
+                        <td className="px-4 py-2.5 font-semibold">
+                          <span className={op.isActive ? 'text-emerald-700' : 'text-amber-700'}>
+                            {op.isActive ? 'Active' : 'Disabled'}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => void toggleOperatorActive(op.uid, !op.isActive)}
+                            className="rounded border border-slate-300 px-2.5 py-1 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
+                          >
+                            {op.isActive ? 'Disable' : 'Enable'}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
+        ) : (
+          <div className="text-xs text-slate-500">
+            Sign in with your Google Admin account in <strong>Security &amp; Backups</strong> to authorize or manage multi-device cloud operators.
+          </div>
+        )}
+      </section>
     </div>
   );
 };
+

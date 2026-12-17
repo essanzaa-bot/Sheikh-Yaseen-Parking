@@ -15,7 +15,8 @@ export const StaffActivityView: React.FC<StaffActivityViewProps> = ({ user }) =>
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  const deptLabel = user.department === 'motorcycle' ? 'Motorcycle' : 'Car';
+  const deptLabel =
+    user.department === 'both' ? 'All Vehicles' : user.department === 'motorcycle' ? 'Motorcycle' : 'Car';
   const showFinancial = user.permissions.viewFinancialReports;
 
   const loadLogs = useCallback(async (silent = false) => {

@@ -1,0 +1,458 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized administrator account mapped by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 40
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt"]
+    },
+    "OperatorProfile": {
+      "title": "OperatorProfile",
+      "description": "Authorized multi-device gate operator linked to Firebase Google Sign-In.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "role": {
+          "type": "string",
+          "enum": ["owner", "staff"]
+        },
+        "department": {
+          "type": "string",
+          "enum": ["car", "motorcycle", "both"]
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "staffId": {
+          "type": "integer"
+        },
+        "createdByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "role",
+        "department",
+        "isActive",
+        "staffId",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ParkingSettingsDoc": {
+      "title": "ParkingSettingsDoc",
+      "description": "Centralized system settings, parking rates, receipt formatting, and token sequence config.",
+      "type": "object",
+      "properties": {
+        "businessName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "carRate": {
+          "type": "number"
+        },
+        "motorcycleRate": {
+          "type": "number"
+        },
+        "serviceStartTime": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^\\d{2}:\\d{2}$"
+        },
+        "serviceEndTime": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^\\d{2}:\\d{2}$"
+        },
+        "is24_7": {
+          "type": "boolean"
+        },
+        "currency": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "timezone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "printerPaperWidth": {
+          "type": "string",
+          "enum": ["80mm", "58mm"]
+        },
+        "printerMode": {
+          "type": "string",
+          "enum": ["browser_auto", "local_bridge", "qz_tray", "web_serial", "preview_only"]
+        },
+        "qzPrinterName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "receiptHeader": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "receiptFooter": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "receiptShowCharges": {
+          "type": "boolean"
+        },
+        "carTokenStart": {
+          "type": "integer"
+        },
+        "motorcycleTokenStart": {
+          "type": "integer"
+        },
+        "carTokenPrefix": {
+          "type": "string",
+          "maxLength": 12
+        },
+        "motorcycleTokenPrefix": {
+          "type": "string",
+          "maxLength": 12
+        },
+        "tokenResetDaily": {
+          "type": "boolean"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "businessName",
+        "carRate",
+        "motorcycleRate",
+        "serviceStartTime",
+        "serviceEndTime",
+        "is24_7",
+        "currency",
+        "timezone",
+        "printerPaperWidth",
+        "printerMode",
+        "qzPrinterName",
+        "receiptHeader",
+        "receiptFooter",
+        "receiptShowCharges",
+        "carTokenStart",
+        "motorcycleTokenStart",
+        "carTokenPrefix",
+        "motorcycleTokenPrefix",
+        "tokenResetDaily",
+        "updatedByUid",
+        "updatedAt"
+      ]
+    },
+    "TokenCounter": {
+      "title": "TokenCounter",
+      "description": "Atomic sequential token counter per vehicle category and date.",
+      "type": "object",
+      "properties": {
+        "counterId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "vehicleType": {
+          "type": "string",
+          "enum": ["car", "motorcycle"]
+        },
+        "tokenDate": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "lastAssignedNumber": {
+          "type": "integer"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 40
+        }
+      },
+      "required": ["counterId", "vehicleType", "tokenDate", "lastAssignedNumber", "updatedByUid", "updatedAt"]
+    },
+    "ParkingEntryDoc": {
+      "title": "ParkingEntryDoc",
+      "description": "Real-time cloud parking inward transaction record.",
+      "type": "object",
+      "properties": {
+        "clientEntryId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ticketNumber": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "dailyTokenNumber": {
+          "type": "integer"
+        },
+        "tokenDate": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "vehicleRegistration": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9\\-\\s]{2,24}$"
+        },
+        "vehicleType": {
+          "type": "string",
+          "enum": ["car", "motorcycle"]
+        },
+        "parkingAmount": {
+          "type": "number"
+        },
+        "entryDatetime": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "entryPktDate": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "staffId": {
+          "type": "integer"
+        },
+        "staffName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "operatorUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "deviceId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "syncStatus": {
+          "type": "string",
+          "enum": ["synced", "reconciled"]
+        },
+        "isDeleted": {
+          "type": "boolean"
+        },
+        "editCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "clientEntryId",
+        "ticketNumber",
+        "dailyTokenNumber",
+        "tokenDate",
+        "vehicleRegistration",
+        "vehicleType",
+        "parkingAmount",
+        "entryDatetime",
+        "entryPktDate",
+        "staffId",
+        "staffName",
+        "operatorUid",
+        "deviceId",
+        "syncStatus",
+        "isDeleted",
+        "editCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StaffDirectoryDoc": {
+      "title": "StaffDirectoryDoc",
+      "description": "Cloud-mirrored staff summary and department assignment.",
+      "type": "object",
+      "properties": {
+        "staffKey": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "staffId": {
+          "type": "integer"
+        },
+        "username": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "fullName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "department": {
+          "type": "string",
+          "enum": ["car", "motorcycle", "both"]
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "revoked": {
+          "type": "boolean"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "staffKey",
+        "staffId",
+        "username",
+        "fullName",
+        "department",
+        "isActive",
+        "revoked",
+        "updatedByUid",
+        "updatedAt"
+      ]
+    },
+    "ActivityAuditDoc": {
+      "title": "ActivityAuditDoc",
+      "description": "Append-only operational audit record.",
+      "type": "object",
+      "properties": {
+        "logId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actorUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actorName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "action": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "details": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 40
+        }
+      },
+      "required": ["logId", "actorUid", "actorName", "action", "details", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Admin role assignment documents."
+    },
+    "/operators/{operatorUid}": {
+      "schema": { "$ref": "#/entities/OperatorProfile" },
+      "description": "Multi-device cloud operator profiles."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/ParkingSettingsDoc" },
+      "description": "Global parking rates, business info, receipt formatting, and token sequence settings."
+    },
+    "/token_counters/{counterId}": {
+      "schema": { "$ref": "#/entities/TokenCounter" },
+      "description": "Separate atomic sequential token counters for Car and Motorcycle."
+    },
+    "/parking_entries/{clientEntryId}": {
+      "schema": { "$ref": "#/entities/ParkingEntryDoc" },
+      "description": "Real-time multi-device inward parking entries."
+    },
+    "/staff_directory/{staffKey}": {
+      "schema": { "$ref": "#/entities/StaffDirectoryDoc" },
+      "description": "Admin-managed staff department and activation state."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityAuditDoc" },
+      "description": "Immutable activity and security audit logs."
+    }
+  }
+}

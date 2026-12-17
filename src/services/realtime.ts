@@ -6,8 +6,10 @@ export type RealtimeEventType =
   | 'entry_updated'
   | 'entry_deleted'
   | 'entries_synced'
+  | 'drive_sync_updated'
   | 'settings_updated'
   | 'data_cleared'
+  | 'day_rollover'
   | 'staff_updated'
   | 'permissions_updated';
 
@@ -19,18 +21,48 @@ export interface RealtimeEventPayload {
   settings?: ParkingSettings;
   count?: number;
   deletedEntries?: number;
+  resetAt?: string;
+  pktDate?: string;
+  previousPktDate?: string;
   action?: string;
   staffId?: number;
 }
 
 type Listener = (event: RealtimeEventPayload) => void;
+type StatusListener = (connected: boolean) => void;
 
 const listeners = new Set<Listener>();
+const statusListeners = new Set<StatusListener>();
+let sseConnected = false;
 let activeController: AbortController | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let streamGeneration = 0;
 let retryAttempt = 0;
 let streamEnabled = false;
+
+function setSseConnected(next: boolean): void {
+  if (sseConnected === next) return;
+  sseConnected = next;
+  for (const cb of statusListeners) {
+    try {
+      cb(next);
+    } catch {
+      // ignore listener error
+    }
+  }
+}
+
+export function isRealtimeConnected(): boolean {
+  return sseConnected;
+}
+
+export function subscribeRealtimeConnectionStatus(listener: StatusListener): () => void {
+  statusListeners.add(listener);
+  listener(sseConnected);
+  return () => {
+    statusListeners.delete(listener);
+  };
+}
 
 export function subscribeRealtimeEvents(listener: Listener): () => void {
   listeners.add(listener);
@@ -52,6 +84,7 @@ function emitEvent(event: RealtimeEventPayload): void {
 export function stopRealtimeStream(): void {
   streamEnabled = false;
   streamGeneration++;
+  setSseConnected(false);
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -93,6 +126,7 @@ async function connectLoop(generation: number): Promise<void> {
     }
 
     retryAttempt = 0;
+    setSseConnected(true);
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -126,8 +160,10 @@ async function connectLoop(generation: number): Promise<void> {
             type === 'entry_updated' ||
             type === 'entry_deleted' ||
             type === 'entries_synced' ||
+            type === 'drive_sync_updated' ||
             type === 'settings_updated' ||
             type === 'data_cleared' ||
+            type === 'day_rollover' ||
             type === 'staff_updated' ||
             type === 'permissions_updated'
           ) {
@@ -141,21 +177,34 @@ async function connectLoop(generation: number): Promise<void> {
   } catch {
     // reconnect on transient network drop
   } finally {
+    setSseConnected(false);
     if (activeController === controller) {
       activeController = null;
     }
   }
 
   if (!streamEnabled || generation !== streamGeneration) return;
-  const delayMs = Math.min(15000, 1500 * Math.pow(1.6, retryAttempt));
+  const delayMs = Math.min(10000, 500 * Math.pow(1.6, retryAttempt));
   retryAttempt++;
   reconnectTimer = setTimeout(() => {
     void connectLoop(generation);
   }, delayMs);
 }
 
+let onlineHookRegistered = false;
+function ensureOnlineHook(): void {
+  if (onlineHookRegistered || typeof window === 'undefined') return;
+  onlineHookRegistered = true;
+  window.addEventListener('online', () => {
+    if (streamEnabled) {
+      reconnectRealtimeStreamNow();
+    }
+  });
+}
+
 export function startRealtimeStream(): void {
   if (!getAuthToken()) return;
+  ensureOnlineHook();
   if (activeController && streamEnabled) return;
   stopRealtimeStream();
   streamEnabled = true;
@@ -166,6 +215,7 @@ export function startRealtimeStream(): void {
 
 export function reconnectRealtimeStreamNow(): void {
   if (!getAuthToken()) return;
+  ensureOnlineHook();
   if (!streamEnabled) {
     startRealtimeStream();
     return;
